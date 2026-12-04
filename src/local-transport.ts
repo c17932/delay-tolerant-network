@@ -1,0 +1,629 @@
+import {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  sign,
+  verify,
+  type KeyObject
+} from "node:crypto";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
+import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
+import type { DeliveryReceipt } from "./message-queue.js";
+import type { RoutedPacket } from "./routing.js";
+import type { LocalAddress } from "./transport-types.js";
+
+export type { LocalAddress } from "./transport-types.js";
+
+const MAX_FRAME_BYTES = 1024 * 1024;
+const FRAME_HEADER_BYTES = 4;
+
+export interface TransportListenOptions {
+  readonly host?: string;
+  readonly port?: number;
+  readonly identity: Identity;
+  readonly authorizedPeerIds?: readonly string[];
+  readonly isPeerAuthorized?: (identityId: string) => boolean;
+  readonly maxRoutedPacketsPerMinutePerPeer?: number;
+  readonly maxConcurrentRoutedPacketsPerPeer?: number;
+  readonly onRoutedPacket?: (
+    packet: RoutedPacket
+  ) => RoutedAcknowledgement | Promise<RoutedAcknowledgement>;
+}
+
+export type LocalServerOptions = TransportListenOptions;
+
+export interface RoutedAcknowledgement {
+  readonly accepted: true;
+  readonly packetId: string;
+  readonly authenticatedPeerId?: string;
+  readonly receipt?: DeliveryReceipt;
+  readonly identity?: PublicIdentity;
+  readonly nonce?: string;
+  readonly signature?: string;
+}
+
+export interface LocalMessageServer extends LocalAddress {
+  close(): Promise<void>;
+}
+
+export type EnvelopeHandler = (envelope: MessageEnvelope) => void | Promise<void>;
+export type TransportErrorHandler = (error: Error) => void;
+
+interface RoutedAuthentication {
+  readonly identity: PublicIdentity;
+  readonly nonce: string;
+  readonly signature: string;
+}
+
+interface AcknowledgementPayload {
+  readonly protocol: "dtn-link-ack-v1";
+  readonly accepted: true;
+  readonly packetId: string;
+  readonly identity: PublicIdentity;
+  readonly nonce: string;
+  readonly receipt?: DeliveryReceipt;
+}
+
+interface PeerAdmissionBucket {
+  readonly timestamps: number[];
+  inFlight: number;
+}
+
+function decode(value: string): Buffer {
+  return Buffer.from(value, "base64url");
+}
+
+function encode(value: Buffer): string {
+  return value.toString("base64url");
+}
+
+function validatePublicIdentity(identity: PublicIdentity): KeyObject {
+  const signingKeyBytes = decode(identity.signingKey);
+  if (createHash("sha256").update(signingKeyBytes).digest("hex") !== identity.id) {
+    throw new Error("Peer identity ID does not match its signing key");
+  }
+  const signingKey = createPublicKey({
+    key: signingKeyBytes,
+    format: "der",
+    type: "spki"
+  });
+  const proofPayload = Buffer.from(
+    `dtn-identity-v1\n${identity.id}\n${identity.encryptionKey}`
+  );
+  if (!verify(null, proofPayload, signingKey, decode(identity.encryptionKeyProof))) {
+    throw new Error("Peer identity encryption-key proof is invalid");
+  }
+  return signingKey;
+}
+
+function authenticationPayload(
+  kind: "envelope" | "routed",
+  payload: MessageEnvelope | RoutedPacket,
+  requestId: string,
+  identityId: string,
+  nonce: string
+): Buffer {
+  return Buffer.from(JSON.stringify({
+    protocol: "dtn-link-auth-v1",
+    kind,
+    requestId,
+    identityId,
+    nonce,
+    payload
+  }));
+}
+
+function acknowledgementPayload(acknowledgement: AcknowledgementPayload): Buffer {
+  return Buffer.from(JSON.stringify(acknowledgement));
+}
+
+function framePayload(payload: Buffer): Buffer {
+  if (payload.length > MAX_FRAME_BYTES) {
+    throw new Error(`Message exceeds the ${MAX_FRAME_BYTES}-byte transport limit`);
+  }
+
+  const frame = Buffer.allocUnsafe(FRAME_HEADER_BYTES + payload.length);
+  frame.writeUInt32BE(payload.length, 0);
+  payload.copy(frame, FRAME_HEADER_BYTES);
+  return frame;
+}
+
+function frameEnvelope(
+  envelope: MessageEnvelope,
+  requestId: string,
+  authentication: RoutedAuthentication
+): Buffer {
+  return framePayload(Buffer.from(JSON.stringify({
+    kind: "envelope",
+    requestId,
+    envelope,
+    authentication
+  })));
+}
+
+function frameRoutedPacket(
+  packet: RoutedPacket,
+  requestId: string,
+  authentication: RoutedAuthentication
+): Buffer {
+  return framePayload(Buffer.from(JSON.stringify({
+    kind: "routed",
+    packet,
+    requestId,
+    authentication
+  })));
+}
+
+function frameAuthenticatedEnvelope(
+  envelope: MessageEnvelope,
+  requestId: string,
+  authentication: RoutedAuthentication
+): Buffer {
+  return framePayload(Buffer.from(JSON.stringify({
+    kind: "envelope",
+    envelope,
+    requestId,
+    authentication
+  })));
+}
+
+function parseFrame(
+  payload: Buffer
+): { readonly kind: "envelope"; readonly envelope: MessageEnvelope; readonly requestId: string; readonly authentication: RoutedAuthentication } |
+  {
+    readonly kind: "routed";
+    readonly packet: RoutedPacket;
+    readonly requestId: string;
+    readonly authentication: RoutedAuthentication;
+  } {
+  const value: unknown = JSON.parse(payload.toString("utf8"));
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    (value.kind === "routed" || value.kind === "envelope") &&
+    "requestId" in value &&
+    typeof value.requestId === "string" &&
+    value.requestId.length > 0 &&
+    value.requestId.length <= 128 &&
+    (value.kind === "routed" && "packet" in value && typeof value.packet === "object" && value.packet !== null ||
+      value.kind === "envelope" && "envelope" in value && typeof value.envelope === "object" && value.envelope !== null) &&
+    "authentication" in value &&
+    typeof value.authentication === "object" &&
+    value.authentication !== null &&
+    "identity" in value.authentication &&
+    typeof value.authentication.identity === "object" &&
+    value.authentication.identity !== null &&
+    "nonce" in value.authentication &&
+    typeof value.authentication.nonce === "string" &&
+    "signature" in value.authentication &&
+    typeof value.authentication.signature === "string"
+  ) {
+    if (value.kind === "envelope" && "envelope" in value) {
+      return {
+        kind: "envelope",
+        envelope: value.envelope as MessageEnvelope,
+        requestId: value.requestId,
+        authentication: value.authentication as RoutedAuthentication
+      };
+    }
+    if (value.kind === "routed" && "packet" in value) {
+      return {
+        kind: "routed",
+        packet: value.packet as RoutedPacket,
+        requestId: value.requestId,
+        authentication: value.authentication as RoutedAuthentication
+      };
+    }
+  }
+  throw new Error("Received an invalid authenticated transport frame");
+}
+
+function receiveFrames(
+  socket: Socket,
+  onEnvelope: EnvelopeHandler,
+  options: LocalServerOptions,
+  onError: TransportErrorHandler,
+  peerBuckets: Map<string, PeerAdmissionBucket>
+): void {
+  let pending = Buffer.alloc(0);
+  let requestHandled = false;
+  const authorizedPeerIds = new Set(options.authorizedPeerIds ?? []);
+  const maxPacketsPerMinute = options.maxRoutedPacketsPerMinutePerPeer ?? 60;
+  const maxConcurrentPerPeer = options.maxConcurrentRoutedPacketsPerPeer ?? 4;
+
+  const authorizeRequest = (
+    kind: "envelope" | "routed",
+    payload: MessageEnvelope | RoutedPacket,
+    requestId: string,
+    authentication: RoutedAuthentication
+  ): { readonly peerId: string; readonly bucket: PeerAdmissionBucket } => {
+    const signingKey = validatePublicIdentity(authentication.identity);
+    const peerId = authentication.identity.id;
+    const authorized = options.isPeerAuthorized?.(peerId) ?? authorizedPeerIds.has(peerId);
+    if (!authorized) {
+      throw new Error("Peer identity is not authorized for routed delivery");
+    }
+    const nonceBytes = decode(authentication.nonce);
+    if (nonceBytes.length < 16 || nonceBytes.length > 64) {
+      throw new Error("Routed authentication nonce is invalid");
+    }
+    if (
+      !verify(
+        null,
+        authenticationPayload(kind, payload, requestId, peerId, authentication.nonce),
+        signingKey,
+        decode(authentication.signature)
+      )
+    ) {
+      throw new Error("Routed request signature is invalid");
+    }
+
+    const time = Date.now();
+    const bucket = peerBuckets.get(peerId) ?? { timestamps: [], inFlight: 0 };
+    while (bucket.timestamps.length > 0 && bucket.timestamps[0]! <= time - 60_000) {
+      bucket.timestamps.shift();
+    }
+    if (bucket.timestamps.length >= maxPacketsPerMinute) {
+      throw new Error("Peer exceeded the routed packet rate limit");
+    }
+    if (bucket.inFlight >= maxConcurrentPerPeer) {
+      throw new Error("Peer exceeded the concurrent routed packet limit");
+    }
+    bucket.timestamps.push(time);
+    bucket.inFlight += 1;
+    peerBuckets.set(peerId, bucket);
+    return { peerId, bucket };
+  };
+
+  const handleMessage = async (
+    message: ReturnType<typeof parseFrame>
+  ): Promise<RoutedAcknowledgement> => {
+    const requestId = message.requestId;
+    const payload = message.kind === "routed" ? message.packet : message.envelope;
+    const { peerId, bucket } = authorizeRequest(
+      message.kind,
+      payload,
+      requestId,
+      message.authentication
+    );
+    try {
+      let receipt: DeliveryReceipt | undefined;
+      if (message.kind === "routed") {
+        if (!options.onRoutedPacket) {
+          throw new Error("Routed transport has no packet handler");
+        }
+        const received = await options.onRoutedPacket(message.packet);
+        if (
+          received === undefined ||
+          received.accepted !== true ||
+          received.packetId !== message.packet.packetId
+        ) {
+          throw new Error("Routed packet was not durably acknowledged");
+        }
+        receipt = received.receipt;
+      } else {
+        if (message.envelope.senderId !== peerId) {
+          throw new Error("Envelope sender does not match the authenticated peer");
+        }
+        await onEnvelope(message.envelope);
+      }
+      const acknowledgement: AcknowledgementPayload = {
+        protocol: "dtn-link-ack-v1",
+        accepted: true,
+        packetId: requestId,
+        identity: options.identity.publicIdentity,
+        nonce: message.authentication.nonce,
+        ...(receipt === undefined ? {} : { receipt })
+      };
+      return {
+        accepted: true,
+        packetId: requestId,
+        authenticatedPeerId: peerId,
+        ...(receipt === undefined ? {} : { receipt }),
+        identity: acknowledgement.identity,
+        nonce: acknowledgement.nonce,
+        signature: encode(sign(null, acknowledgementPayload(acknowledgement), options.identity.signingPrivateKey))
+      };
+    } finally {
+      bucket.inFlight -= 1;
+    }
+  };
+
+  socket.on("data", (chunk: Buffer) => {
+    pending = Buffer.concat([pending, chunk]);
+    while (pending.length >= FRAME_HEADER_BYTES) {
+      const length = pending.readUInt32BE(0);
+      if (length === 0 || length > MAX_FRAME_BYTES) {
+        const error = new Error("Received an invalid message frame length");
+        onError(error);
+        socket.destroy();
+        return;
+      }
+      if (pending.length < FRAME_HEADER_BYTES + length) {
+        break;
+      }
+
+      const payload = pending.subarray(FRAME_HEADER_BYTES, FRAME_HEADER_BYTES + length);
+      pending = pending.subarray(FRAME_HEADER_BYTES + length);
+      if (requestHandled) {
+        onError(new Error("A transport connection may carry only one request"));
+        socket.destroy();
+        return;
+      }
+      requestHandled = true;
+      try {
+        const message = parseFrame(payload);
+        void handleMessage(message)
+          .then((acknowledgement) => {
+            socket.end(framePayload(Buffer.from(JSON.stringify({
+              kind: "ack",
+              ...acknowledgement
+            }))));
+          })
+          .catch((error: unknown) => {
+            onError(error instanceof Error ? error : new Error(String(error)));
+            socket.destroy();
+          });
+      } catch (error) {
+        onError(error instanceof Error ? error : new Error(String(error)));
+        socket.destroy();
+        return;
+      }
+    }
+
+    if (pending.length > MAX_FRAME_BYTES + FRAME_HEADER_BYTES) {
+      const error = new Error("Received an oversized message frame");
+      onError(error);
+      socket.destroy();
+    }
+  });
+
+  socket.on("end", () => {
+    if (!requestHandled || pending.length > 0) {
+      onError(new Error(
+        pending.length > 0
+          ? "Connection ended with an incomplete message frame"
+          : "Connection ended before sending a request frame"
+      ));
+      socket.destroy();
+    }
+  });
+  socket.on("error", onError);
+}
+
+export async function listenLocal(
+  onEnvelope: EnvelopeHandler,
+  onError: TransportErrorHandler,
+  options: LocalServerOptions
+): Promise<LocalMessageServer> {
+  validatePublicIdentity(options.identity.publicIdentity);
+  if (
+    options.authorizedPeerIds !== undefined &&
+    (
+      options.authorizedPeerIds.length > 1024 ||
+      options.authorizedPeerIds.some((id) => !/^[a-f0-9]{64}$/.test(id))
+    )
+  ) {
+    throw new Error("Transport authorizedPeerIds list is invalid");
+  }
+  if (options.authorizedPeerIds === undefined && options.isPeerAuthorized === undefined) {
+    throw new Error("Transport requires an explicit peer allow-list or authorization callback");
+  }
+  const maxRoutedPacketsPerMinute = options.maxRoutedPacketsPerMinutePerPeer ?? 60;
+  const maxConcurrentRoutedPackets = options.maxConcurrentRoutedPacketsPerPeer ?? 4;
+  if (
+    !Number.isInteger(maxRoutedPacketsPerMinute) ||
+    maxRoutedPacketsPerMinute < 1 ||
+    maxRoutedPacketsPerMinute > 10_000 ||
+    !Number.isInteger(maxConcurrentRoutedPackets) ||
+    maxConcurrentRoutedPackets < 1 ||
+    maxConcurrentRoutedPackets > 100
+  ) {
+    throw new Error("Routed transport admission limits are invalid");
+  }
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 0;
+  const peerBuckets = new Map<string, PeerAdmissionBucket>();
+  const server: Server = createServer({ allowHalfOpen: true }, (socket) =>
+    receiveFrames(socket, onEnvelope, options, onError, peerBuckets)
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    const handleError = (error: Error) => reject(error);
+    server.once("error", handleError);
+    server.listen(port, host, () => {
+      server.off("error", handleError);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    await closeServer(server);
+    throw new Error("Local server did not expose a TCP address");
+  }
+  server.on("error", onError);
+
+  return {
+    host: address.address,
+    port: address.port,
+    close: () => closeServer(server)
+  };
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+export function sendLocalMessage(
+  address: LocalAddress,
+  envelope: MessageEnvelope,
+  identity: Identity,
+  expectedPeerId: string
+): Promise<void> {
+  validatePublicIdentity(identity.publicIdentity);
+  if (envelope.senderId !== identity.publicIdentity.id) {
+    throw new Error("Message envelope sender does not match the transport identity");
+  }
+  const requestId = encode(randomBytes(16));
+  const nonce = encode(randomBytes(32));
+  const authentication: RoutedAuthentication = {
+    identity: identity.publicIdentity,
+    nonce,
+    signature: encode(sign(
+      null,
+      authenticationPayload("envelope", envelope, requestId, identity.publicIdentity.id, nonce),
+      identity.signingPrivateKey
+    ))
+  };
+  const frame = frameAuthenticatedEnvelope(envelope, requestId, authentication);
+  return sendFrame(address, frame, requestId, expectedPeerId, nonce).then(() => undefined);
+}
+
+export function sendLocalRoutedPacket(
+  address: LocalAddress,
+  packet: RoutedPacket,
+  identity: Identity,
+  expectedPeerId: string
+): Promise<RoutedAcknowledgement> {
+  validatePublicIdentity(identity.publicIdentity);
+  const nonce = encode(randomBytes(32));
+  const authentication: RoutedAuthentication = {
+    identity: identity.publicIdentity,
+    nonce,
+    signature: encode(sign(
+      null,
+      authenticationPayload("routed", packet, packet.packetId, identity.publicIdentity.id, nonce),
+      identity.signingPrivateKey
+    ))
+  };
+  const frame = frameRoutedPacket(packet, packet.packetId, authentication);
+  return sendFrame(address, frame, packet.packetId, expectedPeerId, nonce).then((acknowledgement) => {
+    if (acknowledgement === undefined) {
+      throw new Error("Remote peer returned an empty routed-message acknowledgement");
+    }
+    return acknowledgement;
+  });
+}
+
+function sendFrame(
+  address: LocalAddress,
+  frame: Buffer,
+  expectedPacketId?: string,
+  expectedPeerId?: string,
+  expectedNonce?: string
+): Promise<void | RoutedAcknowledgement> {
+  return new Promise<void | RoutedAcknowledgement>((resolve, reject) => {
+    const socket = createConnection(address);
+    socket.once("error", reject);
+    socket.setTimeout(5000, () => {
+      socket.destroy(new Error("Timed out waiting for a transport acknowledgement"));
+    });
+    let response = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      response = Buffer.concat([response, chunk]);
+      if (response.length < FRAME_HEADER_BYTES) {
+        return;
+      }
+      const length = response.readUInt32BE(0);
+      if (length === 0 || length > MAX_FRAME_BYTES) {
+        socket.destroy();
+        reject(new Error("Received an invalid transport acknowledgement frame"));
+        return;
+      }
+      if (response.length < FRAME_HEADER_BYTES + length) {
+        return;
+      }
+      try {
+        const ack: unknown = JSON.parse(response.subarray(FRAME_HEADER_BYTES, FRAME_HEADER_BYTES + length).toString("utf8"));
+        if (
+          typeof ack !== "object" ||
+          ack === null ||
+          !("kind" in ack) ||
+          ack.kind !== "ack" ||
+          !("accepted" in ack) ||
+          ack.accepted !== true
+        ) {
+          throw new Error("Remote peer did not acknowledge the message");
+        }
+        if (expectedPacketId !== undefined) {
+          if (expectedPeerId === undefined || expectedNonce === undefined) {
+            throw new Error("Routed acknowledgement validation requires a peer and nonce");
+          }
+          if (
+            !("packetId" in ack) ||
+            ack.packetId !== expectedPacketId ||
+            !("identity" in ack) ||
+            typeof ack.identity !== "object" ||
+            ack.identity === null ||
+            !("nonce" in ack) ||
+            ack.nonce !== expectedNonce ||
+            !("signature" in ack) ||
+            typeof ack.signature !== "string" ||
+            "receipt" in ack &&
+              ack.receipt !== undefined &&
+              (typeof ack.receipt !== "object" || ack.receipt === null)
+          ) {
+            throw new Error("Received an invalid routed-message acknowledgement");
+          }
+          const peerIdentity = ack.identity as PublicIdentity;
+          if (peerIdentity.id !== expectedPeerId) {
+            throw new Error("Routed acknowledgement came from an unexpected peer");
+          }
+          const peerSigningKey = validatePublicIdentity(peerIdentity);
+          const unsignedAcknowledgement: AcknowledgementPayload = {
+            protocol: "dtn-link-ack-v1",
+            accepted: true,
+            packetId: expectedPacketId,
+            identity: peerIdentity,
+            nonce: expectedNonce,
+            ...(
+              "receipt" in ack && ack.receipt !== undefined
+                ? { receipt: ack.receipt as DeliveryReceipt }
+                : {}
+            )
+          };
+          if (!verify(
+            null,
+            acknowledgementPayload(unsignedAcknowledgement),
+            peerSigningKey,
+            decode(ack.signature)
+          )) {
+            throw new Error("Routed acknowledgement signature is invalid");
+          }
+          resolve({
+            accepted: true,
+            packetId: expectedPacketId,
+            authenticatedPeerId: peerIdentity.id,
+            ...(
+              "receipt" in ack && ack.receipt !== undefined
+                ? { receipt: ack.receipt as DeliveryReceipt }
+                : {}
+            )
+          });
+        } else {
+          resolve();
+        }
+        socket.setTimeout(0);
+        socket.destroy();
+      } catch (error) {
+        socket.destroy();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    socket.on("end", () => {
+      if (
+        response.length < FRAME_HEADER_BYTES ||
+        response.length < FRAME_HEADER_BYTES + response.readUInt32BE(0)
+      ) {
+        reject(new Error("Connection ended before acknowledging the message"));
+      }
+    });
+    socket.once("connect", () => {
+      socket.end(frame);
+    });
+  });
+}
