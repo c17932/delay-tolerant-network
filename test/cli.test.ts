@@ -258,3 +258,58 @@ test("sends and reads a message across two CLI processes", async () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("manages groups and directory records offline", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "dtn-cli-dir-"));
+  const aliceDirectory = join(directory, "alice");
+  const bobDirectory = join(directory, "bob");
+  const recordPath = join(directory, "bob-record.json");
+  const endpointPath = join(directory, "endpoints.json");
+  const environment = { DTN_PASSPHRASE: "cli directory passphrase" };
+  const output: string[] = [];
+  const print = (text: string): void => {
+    output.push(text);
+  };
+
+  try {
+    await runCli(["init", aliceDirectory], environment, print);
+    await runCli(["init", bobDirectory], environment, print);
+    const bobId = output[1]!;
+    writeFileSync(
+      endpointPath,
+      JSON.stringify([{ transport: "tcp", address: { host: "10.0.0.7", port: 4000 } }])
+    );
+    await runCli(
+      ["directory", "export", bobDirectory, recordPath, "bobby"],
+      { ...environment, DTN_ENDPOINT_FILE: endpointPath },
+      print
+    );
+    await runCli(["directory", "import", aliceDirectory, recordPath], environment, print);
+    output.length = 0;
+    await runCli(["directory", "search", aliceDirectory, "bobb"], environment, print);
+    assert.equal((JSON.parse(output[0]!) as unknown[]).length, 1);
+
+    await runCli(["directory", "bookmark", aliceDirectory, bobId, "bob"], environment, print);
+    const bob = createContactStore(join(aliceDirectory, "contacts.json")).get("bob");
+    assert.equal(bob?.publicIdentity.id, bobId);
+    assert.ok(bob?.endpoint !== undefined);
+
+    await runCli(["group", "create", aliceDirectory, "friends"], environment, print);
+    await runCli(["group", "create", aliceDirectory, "all"], environment, print);
+    await assert.rejects(
+      () => runCli(["group", "add", aliceDirectory, "friends", "contact", "ghost"], environment, print),
+      /not bookmarked/
+    );
+    await runCli(["group", "add", aliceDirectory, "friends", "contact", "bob"], environment, print);
+    await runCli(["group", "add", aliceDirectory, "all", "group", "friends"], environment, print);
+    await assert.rejects(
+      () => runCli(["group", "add", aliceDirectory, "friends", "group", "all"], environment, print),
+      /cycle/
+    );
+    output.length = 0;
+    await runCli(["group", "show", aliceDirectory, "all"], environment, print);
+    assert.deepEqual((JSON.parse(output[0]!) as { contacts: string[] }).contacts, ["bob"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

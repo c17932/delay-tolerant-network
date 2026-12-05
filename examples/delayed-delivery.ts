@@ -42,16 +42,13 @@ const received = new Promise<string>((resolve) =>
   bobNode.onMessage((m) => resolve(Buffer.from(m.plaintext).toString()), { replay: true })
 );
 
-// Bob comes online; Alice learns his endpoint (via discovery or a static route).
+// Bob comes online; once Alice learns his endpoint (via discovery or a static
+// route), queued messages are retried immediately.
 aliceNode.contacts.setEndpoint("bob", bobNode.address);
 aliceNode.router.addRoute({
   id: bob.identity.publicIdentity.id,
   kind: "direct",
   endpoint: bobNode.address
 });
-// The background worker retries with exponential backoff (30s base); flush now
-// since we know a route just appeared.
-await aliceNode.router.retryQueued({ force: true });
-
 console.log("bob received:", await received);
 await Promise.all([aliceNode.stop(), bobNode.stop()]);

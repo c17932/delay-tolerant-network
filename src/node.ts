@@ -248,7 +248,8 @@ async function startLockedNode(
           contacts.setMetrics(contact.label, metrics);
         }
       },
-      onMetricsError: onError
+      onMetricsError: onError,
+      retryOnRouteAdded: true
     }
   );
   for (const contact of contacts.list()) {

@@ -274,8 +274,9 @@ honor these sync operations.
 `npm run example` runs `examples/delayed-delivery.ts`: Alice sends to Bob while
 Bob is offline, the encrypted message waits in Alice's durable outbox, and it is
 delivered once Bob starts and a route to him is known. The retry worker retries
-failed messages with exponential backoff (30s base); call
-`node.router.retryQueued({ force: true })` to flush immediately when a route appears.
+failed messages with exponential backoff (30s base), and nodes also retry queued
+messages immediately whenever a route is added or its endpoint changes
+(including at startup), so a recipient coming online is served without waiting.
 
 ## Groups and directory records
 
@@ -462,6 +463,23 @@ shows retry timing and errors without printing encrypted envelopes.
 Run `npm run cli -- outbox prune ./node-state` to remove successfully sent or
 delivered messages and expired routed packets. Retryable failures and unexpired
 queued messages are preserved.
+
+Groups and the directory from the CLI:
+
+```sh
+npm run cli -- group create ./alice friends
+npm run cli -- group add ./alice friends contact bob
+npm run cli -- group add ./alice everyone group friends
+npm run cli -- send-group ./alice everyone "hello all"
+DTN_ENDPOINT_FILE=./endpoints.json npm run cli -- directory export ./bob ./bob-record.json bobby
+npm run cli -- directory import ./alice ./bob-record.json
+npm run cli -- directory search ./alice bob
+npm run cli -- directory bookmark ./alice <identity-id> bob
+DTN_DIRECTORY_GOSSIP=1 DTN_NAME=alice npm run cli -- run ./alice
+```
+
+`DTN_DIRECTORY_GOSSIP=1` enables directory gossip for `run`; `directory
+export` signs a record that can be shared out of band.
 
 The node and state-mutating CLI commands acquire `.dtn-node.lock` so concurrent
 writers fail rather than corrupting state. If startup reports a stale or

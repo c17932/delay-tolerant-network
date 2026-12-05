@@ -4,7 +4,10 @@ import { pathToFileURL } from "node:url";
 import { acquireStateLock } from "./state-lock.js";
 import {
   createContactStore,
+  createDirectoryStore,
+  createGroupStore,
   createIdentity,
+  createIdentityRecord,
   createInbox,
   createMessageQueue,
   loadIdentity,
@@ -16,6 +19,8 @@ import {
   udpTransport,
   udpTcpFallbackTransport,
   validatePublicIdentity,
+  verifyIdentityRecord,
+  type IdentityRecord,
   type NodeOptions,
   type PublicIdentity,
   type RelaySessionStatus
@@ -31,6 +36,16 @@ const USAGE = `Usage:
   npm run cli -- contact endpoint <state-directory> <label> <endpoint.json>
   npm run cli -- contact unroute <state-directory> <label>
   npm run cli -- relay add <state-directory> <relay-label> <session-host> <session-port>
+  npm run cli -- group create|delete <state-directory> <group>
+  npm run cli -- group add|remove <state-directory> <group> <contact|group> <name>
+  npm run cli -- group list <state-directory>
+  npm run cli -- group show <state-directory> <group>
+  npm run cli -- send-group <state-directory> <group> <message>
+  npm run cli -- directory export <state-directory> <record.json> [name]
+  npm run cli -- directory import <state-directory> <record.json>
+  npm run cli -- directory list <state-directory>
+  npm run cli -- directory search <state-directory> <query>
+  npm run cli -- directory bookmark <state-directory> <identity-id> <label> [--relay]
   npm run cli -- status <state-directory>
   npm run cli -- outbox list <state-directory>
   npm run cli -- outbox prune <state-directory>
@@ -42,6 +57,9 @@ const USAGE = `Usage:
 Set DTN_PASSPHRASE for commands that load or create the local identity.
 Set DTN_HOST and DTN_PORT to configure the listener. Set DTN_ADVERTISE_HOST
 to enable signed LAN discovery; optionally set DTN_INTERFACE_ADDRESS.
+Set DTN_ENDPOINT_FILE (a JSON array of endpoints) for "directory export".
+Set DTN_DIRECTORY_GOSSIP=1 (optionally with DTN_NAME) to publish this node's
+signed record and gossip directory records with bookmarked contacts.
 Set DTN_TRANSPORT to tcp (default), udp, or udp-tcp. DTN_ROUTE_WAIT_MS controls
 how long send waits for a trusted route. DTN_RELAY_SESSION_PORT enables an
 inbound relay session listener; DTN_RELAY_HOST, DTN_RELAY_PORT, and DTN_RELAY_ID
@@ -205,6 +223,13 @@ function getNodeOptions(
       port
     },
     ...(Object.keys(relaySessions).length === 0 ? {} : { relaySessions }),
+    ...(environment.DTN_DIRECTORY_GOSSIP === "1"
+      ? {
+          directoryGossip: {
+            ...(environment.DTN_NAME === undefined ? {} : { name: environment.DTN_NAME })
+          }
+        }
+      : {}),
     ...(advertiseHost === undefined
       ? {}
       : {
@@ -446,6 +471,172 @@ export async function runCli(
         }
         contacts.setEndpoint(label);
         print(JSON.stringify({ label, endpoint: null }));
+        return;
+      }
+      throw new Error(USAGE);
+    } finally {
+      releaseLock();
+    }
+  }
+
+  if (command === "group") {
+    const [action, stateDirectory, ...values] = rest;
+    if (stateDirectory === undefined) {
+      throw new Error(USAGE);
+    }
+    const releaseLock = acquireStateLock(stateDirectory);
+    try {
+      const groups = createGroupStore(join(stateDirectory, "groups.json"));
+      const [name, kind, memberName] = values;
+      if ((action === "create" || action === "delete") && values.length === 1 && name !== undefined) {
+        if (action === "create") {
+          print(JSON.stringify(groups.create(name)));
+        } else if (!groups.remove(name)) {
+          throw new Error(`Group does not exist: ${name}`);
+        } else {
+          print(JSON.stringify({ deleted: name }));
+        }
+        return;
+      }
+      if (
+        (action === "add" || action === "remove") &&
+        values.length === 3 &&
+        name !== undefined &&
+        memberName !== undefined &&
+        (kind === "contact" || kind === "group")
+      ) {
+        if (action === "add") {
+          if (kind === "contact") {
+            const contacts = createContactStore(join(stateDirectory, "contacts.json"));
+            if (contacts.get(memberName) === undefined) {
+              throw new Error(`Contact is not bookmarked: ${memberName}`);
+            }
+          }
+          print(JSON.stringify(groups.addMember(name, { kind, name: memberName })));
+        } else if (!groups.removeMember(name, { kind, name: memberName })) {
+          throw new Error(`Not a member of ${name}: ${memberName}`);
+        } else {
+          print(JSON.stringify({ group: name, removed: memberName }));
+        }
+        return;
+      }
+      if (action === "list" && values.length === 0) {
+        print(JSON.stringify(groups.list(), null, 2));
+        return;
+      }
+      if (action === "show" && values.length === 1 && name !== undefined) {
+        const group = groups.get(name);
+        if (group === undefined) {
+          throw new Error(`Group does not exist: ${name}`);
+        }
+        print(JSON.stringify({ ...group, contacts: groups.resolve(name) }, null, 2));
+        return;
+      }
+      throw new Error(USAGE);
+    } finally {
+      releaseLock();
+    }
+  }
+
+  if (command === "send-group") {
+    if (rest.length < 3) {
+      throw new Error(USAGE);
+    }
+    const [stateDirectory, groupName, ...messageParts] = rest;
+    if (stateDirectory === undefined || groupName === undefined) {
+      throw new Error(USAGE);
+    }
+    const groups = createGroupStore(join(stateDirectory, "groups.json"));
+    const contacts = createContactStore(join(stateDirectory, "contacts.json"));
+    const members = groups.resolve(groupName)
+      .map((label) => contacts.get(label)?.publicIdentity.id)
+      .filter((id): id is string => id !== undefined);
+    const node = await startNode(getNodeOptions(stateDirectory, { ...environment, DTN_PORT: "0" }, 0));
+    try {
+      await Promise.all(
+        members.map((id) => waitForRoute(node, id, getRouteWaitMs(environment)))
+      );
+      print(JSON.stringify(
+        await node.sendToGroup(groupName, Buffer.from(messageParts.join(" "))),
+        null,
+        2
+      ));
+    } finally {
+      await node.stop();
+    }
+    return;
+  }
+
+  if (command === "directory") {
+    const [action, stateDirectory, ...values] = rest;
+    if (stateDirectory === undefined) {
+      throw new Error(USAGE);
+    }
+    if (action === "export" && values.length >= 1 && values.length <= 2 && values[0] !== undefined) {
+      const identity = loadIdentity(
+        join(stateDirectory, "identity.json"),
+        requirePassphrase(environment)
+      );
+      const endpointFile = environment.DTN_ENDPOINT_FILE;
+      const endpoints: unknown = endpointFile === undefined
+        ? []
+        : JSON.parse(readFileSync(endpointFile, "utf8"));
+      if (!Array.isArray(endpoints) || !endpoints.every(isTransportEndpoint)) {
+        throw new Error("DTN_ENDPOINT_FILE must contain a JSON array of transport endpoints");
+      }
+      const record = createIdentityRecord(identity, {
+        ...(values[1] === undefined ? {} : { name: values[1] }),
+        endpoints
+      });
+      writeFileSync(values[0], `${JSON.stringify(record, null, 2)}\n`, {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o644
+      });
+      print(values[0]);
+      return;
+    }
+    const releaseLock = acquireStateLock(stateDirectory);
+    try {
+      const directory = createDirectoryStore(join(stateDirectory, "directory.json"));
+      if (action === "import" && values.length === 1 && values[0] !== undefined) {
+        const record = JSON.parse(readFileSync(values[0], "utf8")) as IdentityRecord;
+        verifyIdentityRecord(record);
+        print(JSON.stringify({ id: record.identity.id, stored: directory.put(record) }));
+        return;
+      }
+      if (action === "list" && values.length === 0) {
+        print(JSON.stringify(directory.list(), null, 2));
+        return;
+      }
+      if (action === "search" && values.length === 1 && values[0] !== undefined) {
+        print(JSON.stringify(directory.search(values[0]), null, 2));
+        return;
+      }
+      if (
+        action === "bookmark" &&
+        (values.length === 2 || values.length === 3 && values[2] === "--relay") &&
+        values[0] !== undefined &&
+        values[1] !== undefined
+      ) {
+        const record = directory.lookup(values[0]);
+        if (record === undefined) {
+          throw new Error(`No live directory record for identity: ${values[0]}`);
+        }
+        const endpoint = record.endpoints[0];
+        const contact = createContactStore(join(stateDirectory, "contacts.json")).add(
+          values[1],
+          record.identity,
+          {
+            ...(values[2] === "--relay" ? { relay: true } : {}),
+            ...(endpoint === undefined ? {} : { endpoint })
+          }
+        );
+        print(JSON.stringify({
+          label: contact.label,
+          id: contact.publicIdentity.id,
+          endpoint: contact.endpoint ?? null
+        }));
         return;
       }
       throw new Error(USAGE);

@@ -59,6 +59,11 @@ export interface RouterOptions {
   readonly now?: () => number;
   readonly onRouteMetricsUpdated?: (routeId: string, metrics: RouteMetrics) => void;
   readonly onMetricsError?: (error: Error) => void;
+  /**
+   * Retries queued packets immediately when a route is added or its endpoint
+   * changes, instead of waiting out the retry backoff.
+   */
+  readonly retryOnRouteAdded?: boolean;
 }
 
 export interface RetryWorkerOptions {
@@ -571,6 +576,9 @@ export function createRouter(
       validateRoute(route);
       const metrics = route.metrics ?? {};
       const current = routes.get(route.id);
+      const routeChanged = current === undefined ||
+        JSON.stringify(current.route.endpoint) !== JSON.stringify(route.endpoint) ||
+        current.route.kind !== route.kind;
       routes.set(route.id, {
         route,
         latencyMs: metrics.latencyMs ?? current?.latencyMs ?? 1000,
@@ -578,6 +586,13 @@ export function createRouter(
         load: metrics.load ?? current?.load ?? 0.5,
         carbonGramsPerMb: metrics.carbonGramsPerMb ?? current?.carbonGramsPerMb ?? 100
       });
+      if (options.retryOnRouteAdded === true && routeChanged) {
+        setImmediate(() => {
+          retryQueued({ force: true }).catch((error: unknown) => {
+            options.onMetricsError?.(error instanceof Error ? error : new Error(String(error)));
+          });
+        });
+      }
     },
     removeRoute(id) {
       return routes.delete(id);
