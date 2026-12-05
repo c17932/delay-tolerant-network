@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "cli": "tsx src/cli.ts"
+    "cli": "tsx src/cli.ts",
+    "example": "tsx examples/delayed-delivery.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

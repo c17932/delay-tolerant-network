@@ -115,6 +115,15 @@ test("starts, delivers between, and cleanly stops persistent nodes", async () =>
     assert.equal(liveMessages[0]?.senderId, aliceIdentity.publicIdentity.id);
     assert.deepEqual(liveMessages[0]?.plaintext, plaintext);
     unsubscribe();
+    const byId = await aliceNode.send(bobNode.identity.publicIdentity.id, plaintext);
+    assert.equal(byId.status, "delivered");
+    aliceNode.groups.create("all");
+    aliceNode.groups.addMember("all", { kind: "contact", name: "bob" });
+    aliceNode.groups.addMember("all", { kind: "contact", name: "ghost" });
+    const groupResults = await aliceNode.sendToGroup("all", plaintext);
+    assert.equal(groupResults.length, 2);
+    assert.ok(groupResults.some((r) => r.contact === "bob" && "outcome" in r));
+    assert.ok(groupResults.some((r) => r.contact === "ghost" && "error" in r));
     assert.equal(bobNode.queue.list()[0]?.status, "delivered");
     const savedMetrics = createContactStore(join(aliceDirectory, "contacts.json"))
       .get("bob")?.metrics;
@@ -151,8 +160,8 @@ test("starts, delivers between, and cleanly stops persistent nodes", async () =>
       { replay: true }
     );
     await new Promise<void>((resolvePromise) => setImmediate(resolvePromise));
-    assert.equal(replayedMessages.length, 1);
-    assert.equal(replayedMessages[0]?.packetId, outcome.packetId);
+    assert.equal(replayedMessages.length, 3);
+    assert.ok(replayedMessages.some((message) => message.packetId === outcome.packetId));
     assert.deepEqual(replayedMessages[0]?.plaintext, plaintext);
     unsubscribeReplay();
     assert.equal(bobNode.queue.list()[0]?.status, "delivered");

@@ -230,7 +230,7 @@ Signed multicast advertisements retain the legacy TCP address and include the
 composite endpoint when available. New peers prefer the composite endpoint;
 older peers continue to use the TCP address.
 
-`node.send(label, plaintext)` requires the recipient to be bookmarked in the
+`node.send(recipient, plaintext)` takes a contact label or identity ID and requires the recipient to be bookmarked in the
 local `contacts.json`; it encrypts for that identity and returns the router's
 `RouteOutcome` (`delivered`, `forwarded`, or `queued`). When routes are
 unavailable, the encrypted envelope and bounded routing state remain in the
@@ -268,6 +268,51 @@ State snapshots are written to unique same-directory temporary files, flushed
 to disk, then atomically renamed into place; the containing directory is also
 flushed so the replacement survives a crash or power loss on filesystems that
 honor these sync operations.
+
+## Quick example: delayed delivery
+
+`npm run example` runs `examples/delayed-delivery.ts`: Alice sends to Bob while
+Bob is offline, the encrypted message waits in Alice's durable outbox, and it is
+delivered once Bob starts and a route to him is known. The retry worker retries
+failed messages with exponential backoff (30s base); call
+`node.router.retryQueued({ force: true })` to flush immediately when a route appears.
+
+## Groups and directory records
+
+`node.groups` (`groups.json`) holds named groups of contact labels and of other
+groups; `groups.resolve(name)` expands nesting to unique contacts and cycles are
+rejected. `node.sendToGroup(name, bytes)` sends to each member independently
+(each is encrypted per recipient and queued for retry if unreachable) and
+returns a per-contact outcome or error.
+
+`createIdentityRecord(identity, { name, endpoints })` produces a signed,
+expiring, self-certifying record. `node.directory` (`directory.json`) stores
+records received from anyone (`put`/`merge`), keeps the newest valid record per
+identity, and supports `lookup(id)` and `search(query)`. Records only help
+*find* an identity and its endpoints; to message someone you still bookmark
+them. 
+### Directory gossip
+
+Opt in with `startNode({ ..., directoryGossip: { name: "alice", intervalMs: 60000, fanout: 3 } })`.
+The node publishes its own signed record (name and listening endpoint,
+refreshed automatically) and periodically syncs digests with a few random
+bookmarked contacts, exchanging only the records each side lacks. Gossip is
+carried as ordinary encrypted DTN messages, so it is store-and-forward: an
+offline peer catches up when it reconnects, and records spread transitively
+(Carol can learn Alice through Bob without bookmarking her). Protocol messages
+are consumed by the node and never reach `onMessage` or the inbox. Every record
+is signature-checked on receipt, so relaying peers need not be trusted.
+
+- `await node.searchDirectory("ali", { timeoutMs })` asks contacts' directories
+  and returns local matches; late replies are merged for later searches.
+- `node.bookmarkFromDirectory(id, label)` bookmarks a found identity, saves its
+  published endpoint, and installs a route.
+
+Limits: gossip only flows between mutually bookmarked contacts (a "directory
+node" is just a node you bookmark), so there is no stranger-facing public
+query path yet; names are self-asserted, so trust the identity ID rather than
+the name; search asks direct contacts only (one hop), relying on gossip to have
+spread records further.
 
 ## Persistent internet relay
 

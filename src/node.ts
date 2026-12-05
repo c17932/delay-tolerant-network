@@ -5,6 +5,13 @@ import { loadIdentity, sealMessage } from "./index.js";
 import { acquireStateLock } from "./state-lock.js";
 import { createContactStore } from "./contact-store.js";
 import { createInbox } from "./inbox.js";
+import { createDirectoryStore, type DirectoryStore } from "./directory.js";
+import {
+  createDirectoryGossip,
+  type DirectoryGossip,
+  type DirectoryGossipOptions
+} from "./directory-gossip.js";
+import { createGroupStore, type GroupStore } from "./group-store.js";
 import { createMessageQueue } from "./message-queue.js";
 import {
   listenForTrustedPeers,
@@ -29,7 +36,8 @@ import {
   type Router,
   type RouteOutcome
 } from "./routing.js";
-import type { ContactStore } from "./contact-store.js";
+import type { Contact, ContactStore } from "./contact-store.js";
+import type { IdentityRecord } from "./directory.js";
 import type { InboxRecord, MessageInbox } from "./inbox.js";
 import type { MessageQueue } from "./message-queue.js";
 import type { Identity, MessageEnvelope } from "./index.js";
@@ -57,6 +65,11 @@ export interface NodeOptions {
   };
   readonly onRelaySessionStatus?: (status: RelaySessionStatus) => void;
   readonly retryWorker?: RetryWorkerOptions;
+  /**
+   * Opt-in: publish this node's signed record and gossip directory records with
+   * bookmarked contacts over ordinary DTN messages.
+   */
+  readonly directoryGossip?: DirectoryGossipOptions;
   readonly onError?: TransportErrorHandler;
   readonly transport?: DtnTransport;
 }
@@ -68,19 +81,45 @@ export interface ReceivedMessage {
   readonly plaintext: Uint8Array;
 }
 
+export type GroupSendResult =
+  | { readonly contact: string; readonly outcome: RouteOutcome }
+  | { readonly contact: string; readonly error: string };
+
 export type MessageListener = (message: ReceivedMessage) => void | Promise<void>;
 
 export interface DtnNode {
   readonly identity: Identity;
   readonly address: TransportEndpoint;
   readonly contacts: ContactStore;
+  readonly groups: GroupStore;
+  readonly directory: DirectoryStore;
   readonly inbox: MessageInbox;
   readonly queue: MessageQueue;
   readonly router: Router;
   readonly discovery?: TrustedPeerDiscovery;
   readonly relaySessionAddress?: LocalAddress;
   readonly relaySessionConnected: boolean;
-  send(contactLabel: string, plaintext: Uint8Array): Promise<RouteOutcome>;
+  /** Sends to a bookmarked contact, addressed by label or identity ID. */
+  send(recipient: string, plaintext: Uint8Array): Promise<RouteOutcome>;
+  /**
+   * Sends to every contact in a group, expanding nested groups. Each member is
+   * sent independently (and queued for retry if unreachable); one member's
+   * failure does not stop the others.
+   */
+  sendToGroup(group: string, plaintext: Uint8Array): Promise<readonly GroupSendResult[]>;
+  /**
+   * Searches the local directory after querying contacts' directories (needs
+   * `directoryGossip`). Late replies are merged and visible to later searches.
+   */
+  searchDirectory(
+    query: string,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<readonly IdentityRecord[]>;
+  /**
+   * Bookmarks an identity found in the directory (by ID), saving its first
+   * published endpoint, and installs a route to it.
+   */
+  bookmarkFromDirectory(id: string, label: string, options?: { readonly relay?: boolean }): Contact;
   onMessage(
     listener: MessageListener,
     options?: { readonly replay?: boolean }
@@ -131,6 +170,8 @@ async function startLockedNode(
   );
   const contacts = createContactStore(join(options.stateDirectory, "contacts.json"));
   const queue = createMessageQueue(join(options.stateDirectory, "outbox.json"));
+  const groups = createGroupStore(join(options.stateDirectory, "groups.json"));
+  const directory = createDirectoryStore(join(options.stateDirectory, "directory.json"));
   const inbox = createInbox(join(options.stateDirectory, "inbox.json"), identity, contacts);
   const transport = options.transport ?? tcpTransport;
   const onError = options.onError ?? defaultErrorHandler;
@@ -170,10 +211,26 @@ async function startLockedNode(
       void notifyListener(subscription, message);
     }
   };
+  const sendTo = async (recipient: string, plaintext: Uint8Array): Promise<RouteOutcome> => {
+    const contact = contacts.get(recipient) ?? contacts.getById(recipient);
+    if (contact === undefined) {
+      throw new Error(`Recipient contact is not bookmarked: ${recipient}`);
+    }
+    return router.send(sealMessage(identity, contact.publicIdentity, plaintext));
+  };
+
+  let gossip: DirectoryGossip | undefined;
   const acceptMessage = (packetId: string, envelope: MessageEnvelope): void => {
     const isNewMessage = !inbox.has(packetId);
     const record = inbox.accept(packetId, envelope);
     if (isNewMessage) {
+      const plaintext = inbox.read(record.packetId);
+      // Directory protocol traffic is consumed here and never shown to the application.
+      if (gossip !== undefined && plaintext !== undefined &&
+        gossip.handle(record.senderIdentity.id, plaintext)) {
+        inbox.remove(record.packetId);
+        return;
+      }
       publishMessage(record);
     }
   };
@@ -283,12 +340,27 @@ async function startLockedNode(
         server.discoveryEndpoint?.(discoveryConfig.advertiseHost)
       );
     }
+    if (options.directoryGossip !== undefined) {
+      gossip = createDirectoryGossip(
+        {
+          identity,
+          directory,
+          contacts,
+          endpoint: () => server.endpoint,
+          send: sendTo,
+          onError
+        },
+        options.directoryGossip
+      );
+      gossip.start();
+    }
     retryWorker = router.startRetryWorker({
       ...options.retryWorker,
       onError: options.retryWorker?.onError ?? onError
     });
   } catch (error) {
     retryWorker?.stop();
+    gossip?.stop();
     const cleanupErrors: unknown[] = [];
     if (discovery !== undefined) {
       try {
@@ -330,6 +402,8 @@ async function startLockedNode(
     identity,
     address: server.endpoint,
     contacts,
+    groups,
+    directory,
     inbox,
     queue,
     router,
@@ -340,12 +414,45 @@ async function startLockedNode(
     get relaySessionConnected() {
       return relaySessionClient?.connected === true;
     },
-    async send(contactLabel, plaintext) {
-      const contact = contacts.get(contactLabel);
-      if (contact === undefined) {
-        throw new Error(`Recipient contact is not bookmarked: ${contactLabel}`);
+    send: sendTo,
+    async searchDirectory(query, searchOptions) {
+      if (gossip === undefined) {
+        return directory.search(query);
       }
-      return router.send(sealMessage(identity, contact.publicIdentity, plaintext));
+      return gossip.search(query, searchOptions);
+    },
+    bookmarkFromDirectory(id, label, bookmarkOptions = {}) {
+      const record = directory.lookup(id);
+      if (record === undefined) {
+        throw new Error(`No live directory record for identity: ${id}`);
+      }
+      const endpoint = record.endpoints[0];
+      const contact = contacts.add(label, record.identity, {
+        ...(bookmarkOptions.relay === true ? { relay: true } : {}),
+        ...(endpoint === undefined ? {} : { endpoint })
+      });
+      if (endpoint !== undefined) {
+        router.addRoute({
+          id: record.identity.id,
+          kind: contact.relay === true ? "relay" : "direct",
+          endpoint
+        });
+      }
+      return contact;
+    },
+    async sendToGroup(group, plaintext) {
+      const results: GroupSendResult[] = [];
+      for (const contact of groups.resolve(group)) {
+        try {
+          results.push({ contact, outcome: await sendTo(contact, plaintext) });
+        } catch (error) {
+          results.push({
+            contact,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+      return results;
     },
     onMessage(listener, listenerOptions = {}) {
       const replay = listenerOptions.replay === true ? inbox.list() : [];
@@ -377,6 +484,7 @@ async function startLockedNode(
       if (stopPromise === undefined) {
         stopPromise = (async () => {
           retryWorker?.stop();
+          gossip?.stop();
           const cleanupErrors: unknown[] = [];
           if (relaySessionClient !== undefined) {
             try {

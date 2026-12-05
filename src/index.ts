@@ -63,6 +63,30 @@ export {
 } from "./local-transport.js";
 
 export {
+  createDirectoryStore,
+  createIdentityRecord,
+  verifyIdentityRecord,
+  type DirectoryStore,
+  type IdentityRecord,
+  type IdentityRecordOptions
+} from "./directory.js";
+
+export {
+  createDirectoryGossip,
+  DIRECTORY_MESSAGE_PREFIX,
+  type DirectoryGossip,
+  type DirectoryGossipOptions
+} from "./directory-gossip.js";
+
+export {
+  createGroupStore,
+  loadGroups,
+  type Group,
+  type GroupMember,
+  type GroupStore
+} from "./group-store.js";
+
+export {
   createContactStore,
   loadContacts,
   saveContacts,
@@ -82,6 +106,7 @@ export {
 export {
   startNode,
   type DtnNode,
+  type GroupSendResult,
   type MessageListener,
   type NodeOptions,
   type ReceivedMessage
