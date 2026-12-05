@@ -30,6 +30,7 @@ const MAX_RECORDS_PER_REPLY = 200;
 const MAX_DIGEST_ENTRIES = 2_000;
 const MAX_QUERY_LENGTH = 128;
 const MAX_PENDING_SEARCHES = 64;
+const MAX_MESSAGES_PER_SENDER_PER_MINUTE = 30;
 const SKIP_ROUNDS_AFTER_QUEUED = 5;
 
 export interface DirectoryGossipOptions {
@@ -250,12 +251,29 @@ export function createDirectoryGossip(
     return rounding;
   };
 
+  const senderWindows = new Map<string, number[]>();
+  const withinRateLimit = (senderId: string): boolean => {
+    const time = Date.now();
+    const recent = (senderWindows.get(senderId) ?? []).filter((at) => at > time - 60_000);
+    if (recent.length >= MAX_MESSAGES_PER_SENDER_PER_MINUTE) {
+      senderWindows.set(senderId, recent);
+      return false;
+    }
+    recent.push(time);
+    senderWindows.set(senderId, recent);
+    return true;
+  };
+
   return {
     handle(senderId, plaintext) {
       if (plaintext.length < DIRECTORY_MESSAGE_PREFIX.length ||
         Buffer.from(plaintext.subarray(0, DIRECTORY_MESSAGE_PREFIX.length)).toString() !==
           DIRECTORY_MESSAGE_PREFIX) {
         return false;
+      }
+      if (!withinRateLimit(senderId)) {
+        onError(new Error(`Directory gossip from ${senderId} exceeded the rate limit`));
+        return true;
       }
       try {
         if (plaintext.length > MAX_MESSAGE_BYTES) {

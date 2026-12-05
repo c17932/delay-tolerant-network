@@ -306,8 +306,9 @@ is signature-checked on receipt, so relaying peers need not be trusted.
 
 - `await node.searchDirectory("ali", { timeoutMs })` asks contacts' directories
   and returns local matches; late replies are merged for later searches.
-- `node.bookmarkFromDirectory(id, label)` bookmarks a found identity, saves its
-  published endpoint, and installs a route.
+- `node.bookmarkFromDirectory(id, label, { useEndpoint })` bookmarks a found
+  identity. Gossiped endpoints are untrusted, so the published endpoint is saved
+  and routed only with `useEndpoint: true`.
 
 Limits: gossip only flows between mutually bookmarked contacts (a "directory
 node" is just a node you bookmark), so there is no stranger-facing public
@@ -485,3 +486,38 @@ The node and state-mutating CLI commands acquire `.dtn-node.lock` so concurrent
 writers fail rather than corrupting state. If startup reports a stale or
 unreadable lock, first confirm that no process is using the directory, then
 remove that lock file manually; stale locks are never removed automatically.
+
+## Delivery semantics
+
+- **At-least-once, de-duplicated.** A message is retried until the recipient's
+  signed receipt arrives. The recipient de-duplicates by packet ID (and
+  directly delivered envelopes by a hash of the envelope signature), so the
+  application sees each message once per inbox; there is no ordering guarantee.
+- **Lifetime.** Messages expire after 3 days by default (`maxMessageAgeMs`,
+  hard maximum 30 days). Retries back off from 30s up to 1 hour, up to 100
+  attempts, and a new or changed route triggers an immediate retry.
+- **Failure is reported.** `startNode({ onDelivery })` fires with `delivered` or
+  `failed` (expired / attempts exhausted); `node.deliveryStatus(queueId)` reads
+  the outbox entry for a queued send.
+- **Limits.** `send` rejects plaintext over `maxMessageBytes` (default 512 KiB,
+  max 700 KiB); the outbox and inbox default to 10,000 entries / 256 MiB and
+  refuse new entries when full.
+
+## Security notes
+
+- Every transport request is signed by an authorised (bookmarked) peer and
+  rate-limited per peer. Frames are not encrypted on the wire, but message
+  contents are end-to-end encrypted and signed; replayed frames are
+  de-duplicated rather than re-delivered.
+- Directory records are self-signed. They are rejected if issued in the future
+  or carry oversized endpoints; a full store evicts the record closest to
+  expiry; gossip is rate-limited per sender. Names are unverified: trust the
+  identity ID.
+- Gossiped endpoints are untrusted: `bookmarkFromDirectory` only dials one with
+  `useEndpoint: true`.
+- Known limits: a transport-level replay still consumes the replaying peer's
+  rate budget; there is no key rotation/revocation (a lost key cannot sign its
+  own revocation, so re-bookmark the new identity out of band); multi-hop search
+  and stranger-facing directory queries are not implemented (trust is
+  bookmark-based).
+- Not verified here: behaviour across real networks or NAT; only loopback was tested.

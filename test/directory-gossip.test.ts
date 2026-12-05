@@ -87,7 +87,7 @@ test("gossips signed records transitively, hides protocol traffic, and bookmarks
     const found = await carol.searchDirectory("alic", { timeoutMs: 2_000 });
     assert.equal(found.length, 1);
 
-    const contact = carol.bookmarkFromDirectory(alice, "alice");
+    const contact = carol.bookmarkFromDirectory(alice, "alice", { useEndpoint: true });
     assert.equal(contact.publicIdentity.id, alice);
     assert.equal(contact.endpoint !== undefined, true);
     assert.throws(() => carol.bookmarkFromDirectory("unknown", "x"), /No live directory record/);

@@ -109,6 +109,7 @@ export {
   type GroupSendResult,
   type MessageListener,
   type NodeOptions,
+  type DeliveryEvent,
   type ReceivedMessage
 } from "./node.js";
 

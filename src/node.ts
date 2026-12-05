@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadIdentity, sealMessage } from "./index.js";
@@ -39,7 +39,7 @@ import {
 import type { Contact, ContactStore } from "./contact-store.js";
 import type { IdentityRecord } from "./directory.js";
 import type { InboxRecord, MessageInbox } from "./inbox.js";
-import type { MessageQueue } from "./message-queue.js";
+import type { MessageQueue, QueuedMessage } from "./message-queue.js";
 import type { Identity, MessageEnvelope } from "./index.js";
 import type { LocalAddress, TransportEndpoint } from "./transport-types.js";
 
@@ -70,8 +70,23 @@ export interface NodeOptions {
    * bookmarked contacts over ordinary DTN messages.
    */
   readonly directoryGossip?: DirectoryGossipOptions;
+  /** Largest plaintext accepted by `send` (default 512 KiB; hard routing limit is ~1 MiB encoded). */
+  readonly maxMessageBytes?: number;
+  /**
+   * Fires when a queued message is finally delivered, or permanently fails
+   * (message expired or retry attempts exhausted).
+   */
+  readonly onDelivery?: (event: DeliveryEvent) => void;
   readonly onError?: TransportErrorHandler;
   readonly transport?: DtnTransport;
+}
+
+export interface DeliveryEvent {
+  readonly queueId: string;
+  readonly packetId: string | undefined;
+  readonly recipientId: string;
+  readonly status: "delivered" | "failed";
+  readonly error?: string;
 }
 
 export interface ReceivedMessage {
@@ -106,6 +121,8 @@ export interface DtnNode {
    * sent independently (and queued for retry if unreachable); one member's
    * failure does not stop the others.
    */
+  /** Current outbox state for a queued send (`RouteOutcome.queueId`), if still retained. */
+  deliveryStatus(queueId: string): QueuedMessage | undefined;
   sendToGroup(group: string, plaintext: Uint8Array): Promise<readonly GroupSendResult[]>;
   /**
    * Searches the local directory after querying contacts' directories (needs
@@ -119,7 +136,7 @@ export interface DtnNode {
    * Bookmarks an identity found in the directory (by ID), saving its first
    * published endpoint, and installs a route to it.
    */
-  bookmarkFromDirectory(id: string, label: string, options?: { readonly relay?: boolean }): Contact;
+  bookmarkFromDirectory(id: string, label: string, options?: { readonly relay?: boolean; readonly useEndpoint?: boolean }): Contact;
   onMessage(
     listener: MessageListener,
     options?: { readonly replay?: boolean }
@@ -175,6 +192,10 @@ async function startLockedNode(
   const inbox = createInbox(join(options.stateDirectory, "inbox.json"), identity, contacts);
   const transport = options.transport ?? tcpTransport;
   const onError = options.onError ?? defaultErrorHandler;
+  const maxMessageBytes = options.maxMessageBytes ?? 512 * 1024;
+  if (!Number.isInteger(maxMessageBytes) || maxMessageBytes < 1 || maxMessageBytes > 700 * 1024) {
+    throw new Error("maxMessageBytes must be between 1 and 716800");
+  }
   let relaySessionServer: RelaySessionServer | undefined;
   let relaySessionClient: RelaySessionClient | undefined;
   const sessionOnlyRoutes = new Set<string>();
@@ -216,10 +237,14 @@ async function startLockedNode(
     if (contact === undefined) {
       throw new Error(`Recipient contact is not bookmarked: ${recipient}`);
     }
+    if (plaintext.length > maxMessageBytes) {
+      throw new Error(`Message is ${plaintext.length} bytes; the limit is ${maxMessageBytes}`);
+    }
     return router.send(sealMessage(identity, contact.publicIdentity, plaintext));
   };
 
   let gossip: DirectoryGossip | undefined;
+  const reportedDeliveries = new Set<string>();
   const acceptMessage = (packetId: string, envelope: MessageEnvelope): void => {
     const isNewMessage = !inbox.has(packetId);
     const record = inbox.accept(packetId, envelope);
@@ -249,7 +274,22 @@ async function startLockedNode(
         }
       },
       onMetricsError: onError,
-      retryOnRouteAdded: true
+      retryOnRouteAdded: true,
+      onQueuedResult: (item) => {
+        const terminalFailure = item.status === "failed" &&
+          (item.nextAttemptAt === Number.MAX_SAFE_INTEGER || /expired/i.test(item.lastError ?? ""));
+        if ((item.status !== "delivered" && !terminalFailure) || reportedDeliveries.has(item.id)) {
+          return;
+        }
+        reportedDeliveries.add(item.id);
+        options.onDelivery?.({
+          queueId: item.id,
+          packetId: item.routing?.packetId,
+          recipientId: item.recipientId,
+          status: item.status === "delivered" ? "delivered" : "failed",
+          ...(item.lastError === undefined ? {} : { error: item.lastError })
+        });
+      }
     }
   );
   for (const contact of contacts.list()) {
@@ -264,7 +304,11 @@ async function startLockedNode(
   }
   const server = await transport.listen(
     (envelope) => {
-      acceptMessage(randomUUID(), envelope);
+      // Content-derived id so a replayed frame dedupes instead of re-delivering.
+      acceptMessage(
+        `env-${createHash("sha256").update(envelope.signature).digest("base64url")}`,
+        envelope
+      );
     },
     onError,
     {
@@ -416,6 +460,7 @@ async function startLockedNode(
       return relaySessionClient?.connected === true;
     },
     send: sendTo,
+    deliveryStatus: (queueId) => queue.get(queueId),
     async searchDirectory(query, searchOptions) {
       if (gossip === undefined) {
         return directory.search(query);
@@ -427,7 +472,8 @@ async function startLockedNode(
       if (record === undefined) {
         throw new Error(`No live directory record for identity: ${id}`);
       }
-      const endpoint = record.endpoints[0];
+      // Gossiped endpoints are attacker-controllable; only dial them when the caller opts in.
+      const endpoint = bookmarkOptions.useEndpoint === true ? record.endpoints[0] : undefined;
       const contact = contacts.add(label, record.identity, {
         ...(bookmarkOptions.relay === true ? { relay: true } : {}),
         ...(endpoint === undefined ? {} : { endpoint })

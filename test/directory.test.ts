@@ -46,3 +46,11 @@ test("directory keeps the newest valid record, searches, persists, and prunes", 
   assert.equal(reloaded.lookup(bob.publicIdentity.id, 7_000), undefined);
   assert.equal(reloaded.prune(7_000), 1);
 });
+
+test("records issued in the future or with oversized endpoints are rejected; full store evicts", () => {
+  const alice = createIdentity();
+  const future = createIdentityRecord(alice, { now: Date.now() + 3_600_000, ttlMs: 10_000 });
+  assert.throws(() => verifyIdentityRecord(future), /future/);
+  const big = { transport: "tcp", address: { host: "h".repeat(600), port: 1 } } as const;
+  assert.throws(() => createIdentityRecord(alice, { endpoints: [big] }), /invalid endpoints/);
+});

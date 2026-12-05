@@ -20,7 +20,8 @@ import { isTransportEndpoint, type TransportEndpoint } from "./transport-types.j
 
 const HARD_MAX_HOPS = 8;
 const HARD_MAX_ROUTE_ATTEMPTS = 8;
-const HARD_MAX_MESSAGE_AGE_MS = 10 * 60 * 1000;
+const DEFAULT_MESSAGE_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+const HARD_MAX_MESSAGE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const HARD_MAX_PACKET_BYTES = 1024 * 1024;
 const MAX_ROUTE_LATENCY_MS = 60_000;
 const MAX_ROUTE_CARBON_GRAMS_PER_MB = 1_000;
@@ -64,6 +65,8 @@ export interface RouterOptions {
    * changes, instead of waiting out the retry backoff.
    */
   readonly retryOnRouteAdded?: boolean;
+  /** Called for every queued message processed by a retry run (delivered or failed). */
+  readonly onQueuedResult?: (item: QueuedMessage) => void;
 }
 
 export interface RetryWorkerOptions {
@@ -242,7 +245,7 @@ export function createRouter(
   }
   const maxHops = options.maxHops ?? HARD_MAX_HOPS;
   const maxRouteAttempts = options.maxRouteAttempts ?? HARD_MAX_ROUTE_ATTEMPTS;
-  const maxMessageAgeMs = options.maxMessageAgeMs ?? HARD_MAX_MESSAGE_AGE_MS;
+  const maxMessageAgeMs = options.maxMessageAgeMs ?? DEFAULT_MESSAGE_AGE_MS;
   if (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > HARD_MAX_HOPS) {
     throw new Error(`Router maxHops must be between 1 and ${HARD_MAX_HOPS}`);
   }
@@ -481,11 +484,11 @@ export function createRouter(
     } = {}
   ): Promise<readonly QueuedMessage[]> => {
     const retryAt = retryOptions.now ?? now();
-    const maxAttempts = retryOptions.maxAttempts ?? 12;
+    const maxAttempts = retryOptions.maxAttempts ?? 100;
     if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) {
       throw new Error("Queued route maxAttempts must be between 1 and 100");
     }
-    return queue.retryDue(async (item) => {
+    const processed = await queue.retryDue(async (item) => {
       if (item.routing === undefined) {
         throw new Error("Queued message has no bounded routing metadata");
       }
@@ -519,6 +522,14 @@ export function createRouter(
       requireDeliveryReceipt: true,
       force: retryOptions.force
     });
+    for (const item of processed) {
+      try {
+        options.onQueuedResult?.(item);
+      } catch {
+        // Observer failures must not disturb delivery.
+      }
+    }
+    return processed;
   };
   let retryChain: Promise<void> = Promise.resolve();
   const retryQueued = (
@@ -535,7 +546,7 @@ export function createRouter(
 
   const startRetryWorker = (workerOptions: RetryWorkerOptions = {}): RetryWorker => {
     const intervalMs = workerOptions.intervalMs ?? 30_000;
-    const maxAttempts = workerOptions.maxAttempts ?? 12;
+    const maxAttempts = workerOptions.maxAttempts ?? 100;
     if (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 3_600_000) {
       throw new Error("Retry worker intervalMs must be between 100 and 3600000");
     }

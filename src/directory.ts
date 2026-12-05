@@ -34,6 +34,8 @@ const MAX_ENDPOINTS = 16;
 const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 10_000;
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+const MAX_ENDPOINT_BYTES = 512;
 
 type UnsignedRecord = Omit<IdentityRecord, "signature">;
 
@@ -78,7 +80,11 @@ function assertShape(record: UnsignedRecord): void {
   if (record.name !== undefined && (record.name.length === 0 || record.name.length > MAX_NAME_LENGTH)) {
     throw new Error("Identity record name must be 1-128 characters");
   }
-  if (record.endpoints.length > MAX_ENDPOINTS || !record.endpoints.every(isTransportEndpoint)) {
+  if (
+    record.endpoints.length > MAX_ENDPOINTS ||
+    !record.endpoints.every(isTransportEndpoint) ||
+    record.endpoints.some((endpoint) => JSON.stringify(endpoint).length > MAX_ENDPOINT_BYTES)
+  ) {
     throw new Error("Identity record has invalid endpoints");
   }
 }
@@ -102,6 +108,9 @@ export function verifyIdentityRecord(record: IdentityRecord, now = Date.now()): 
   const { signature, ...unsigned } = record;
   if (unsigned.expiresAt <= unsigned.issuedAt || unsigned.expiresAt - unsigned.issuedAt > MAX_TTL_MS) {
     throw new Error("Identity record has an invalid lifetime");
+  }
+  if (unsigned.issuedAt > now + MAX_CLOCK_SKEW_MS) {
+    throw new Error("Identity record is issued in the future");
   }
   if (unsigned.expiresAt <= now) {
     throw new Error("Identity record has expired");
@@ -182,7 +191,17 @@ export function createDirectoryStore(filePath: string): DirectoryStore {
         }
       }
       if (records.size >= MAX_RECORDS) {
-        throw new Error("Directory store is full");
+        // Evict the record closest to expiry rather than refusing new identities.
+        let victim: IdentityRecord | undefined;
+        for (const candidate of records.values()) {
+          if (victim === undefined || candidate.expiresAt < victim.expiresAt) {
+            victim = candidate;
+          }
+        }
+        if (victim === undefined || victim.expiresAt >= record.expiresAt) {
+          throw new Error("Directory store is full");
+        }
+        records.delete(victim.identity.id);
       }
     }
     records.set(record.identity.id, record);

@@ -86,6 +86,7 @@ export interface MessageQueueOptions {
   readonly maxBytes?: number;
 }
 
+const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_QUEUE_ENTRIES = 10_000;
 const DEFAULT_MAX_QUEUE_BYTES = 256 * 1024 * 1024;
 
@@ -472,7 +473,10 @@ export function createMessageQueue(
           }
         } catch (error) {
           const attemptsAtFailure = attempted.attempts;
-          const retryDelay = retryDelayMs * (2 ** Math.min(attemptsAtFailure - 1, 10));
+          const retryDelay = Math.min(
+            retryDelayMs * (2 ** Math.min(attemptsAtFailure - 1, 10)),
+            MAX_RETRY_DELAY_MS
+          );
           const message = error instanceof Error ? error.message : String(error);
           processed.push(replace({
             ...attempted,

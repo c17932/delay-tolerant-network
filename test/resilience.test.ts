@@ -98,3 +98,51 @@ test("adding a route flushes queued messages without waiting for backoff", async
     await Promise.all(nodes.map((node) => node.stop()));
   }
 });
+
+test("reports delivery, rejects oversized messages, and dedupes replayed envelopes", async () => {
+  const aliceDir = mkdtempSync(join(tmpdir(), "dtn-res3-alice-"));
+  const bobDir = mkdtempSync(join(tmpdir(), "dtn-res3-bob-"));
+  const alice = createIdentity();
+  const bob = createIdentity();
+  saveIdentity(alice, join(aliceDir, "identity.json"), passphrase);
+  saveIdentity(bob, join(bobDir, "identity.json"), passphrase);
+  createContactStore(join(aliceDir, "contacts.json")).add("bob", bob.publicIdentity);
+  createContactStore(join(bobDir, "contacts.json")).add("alice", alice.publicIdentity);
+  const base = { identityPassphrase: passphrase, listen: { host: "127.0.0.1" } };
+  const events: string[] = [];
+  const nodes: DtnNode[] = [];
+  try {
+    const aliceNode = await startNode({
+      ...base,
+      stateDirectory: aliceDir,
+      maxMessageBytes: 1024,
+      onDelivery: (event) => events.push(event.status)
+    });
+    nodes.push(aliceNode);
+    await assert.rejects(aliceNode.send("bob", Buffer.alloc(2048)), /limit is 1024/);
+
+    const outcome = await aliceNode.send("bob", Buffer.from("hello"));
+    assert.equal(outcome.status, "queued");
+    assert.equal(outcome.queueId !== undefined && aliceNode.deliveryStatus(outcome.queueId)?.status !== "delivered", true);
+
+    const bobNode = await startNode({ ...base, stateDirectory: bobDir });
+    nodes.push(bobNode);
+    createContactStore(join(aliceDir, "contacts.json")).setEndpoint("bob", bobNode.address);
+    aliceNode.router.addRoute({ id: bob.publicIdentity.id, kind: "direct", endpoint: bobNode.address });
+    await eventually(() => events.includes("delivered"));
+    assert.equal(aliceNode.deliveryStatus(outcome.queueId!)?.status, "delivered");
+
+    const envelope = bobNode.inbox.list().length === 1
+      ? aliceNode.queue.get(outcome.queueId!)!.envelope
+      : assert.fail("expected one message");
+    const { sendLocalMessage } = await import("../src/index.js");
+    const address = bobNode.address as unknown as { address: { host: string; port: number } };
+    await sendLocalMessage(address.address, envelope, alice, bob.publicIdentity.id);
+    const afterFirst = bobNode.inbox.list().length;
+    await sendLocalMessage(address.address, envelope, alice, bob.publicIdentity.id);
+    await sendLocalMessage(address.address, envelope, alice, bob.publicIdentity.id);
+    assert.equal(bobNode.inbox.list().length, afterFirst);
+  } finally {
+    await Promise.all(nodes.map((node) => node.stop()));
+  }
+});
