@@ -55,6 +55,8 @@ const alice = contacts.get("alice");
 Relay permission is local policy: a peer is installed as a relay route only
 when its bookmark has `{ relay: true }`. Existing bookmarks default to direct
 routes. Change a saved role with `contacts.setRelay("trusted relay", true)`;
+changing a relay back to a direct contact preserves its saved endpoint and
+route metrics.
 trusted discovery applies role changes to active routes and restores previous
 routes when advertisements expire. Set a persistent endpoint with
 `contacts.setEndpoint("trusted relay", { host: "192.168.1.30", port: 4000 })`;

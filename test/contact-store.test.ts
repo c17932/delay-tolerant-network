@@ -125,6 +125,34 @@ test("persists relay permissions and supports changing a contact's relay role", 
   }
 });
 
+test("preserves endpoint and route metrics when removing relay permission", () => {
+  const directory = mkdtempSync(join(tmpdir(), "dtn-contacts-"));
+  const filePath = join(directory, "contacts.json");
+
+  try {
+    const identity = createIdentity();
+    const store = createContactStore(filePath);
+    const endpoint = { host: "127.0.0.1", port: 4000 };
+    const metrics = { latencyMs: 12, successRate: 0.9 };
+    store.add("relay", identity.publicIdentity, {
+      relay: true,
+      endpoint,
+      metrics
+    });
+
+    assert.equal(store.setRelay("relay", false), true);
+    assert.deepEqual(store.get("relay"), {
+      label: "relay",
+      publicIdentity: identity.publicIdentity,
+      endpoint,
+      metrics
+    });
+    assert.deepEqual(createContactStore(filePath).get("relay"), store.get("relay"));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("persists transport-tagged contact endpoints", () => {
   const directory = mkdtempSync(join(tmpdir(), "dtn-contacts-"));
   const filePath = join(directory, "contacts.json");

@@ -6,7 +6,12 @@ import {
   verify,
   type KeyObject
 } from "node:crypto";
-import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
+import {
+  validatePublicIdentity,
+  type Identity,
+  type MessageEnvelope,
+  type PublicIdentity
+} from "./index.js";
 import type {
   DeliveryReceipt,
   MessageQueue,
@@ -140,6 +145,7 @@ export function validateDeliveryReceipt(
   ) {
     throw new Error("Delivery receipt is invalid");
   }
+  validatePublicIdentity(receipt.identity);
   const signingKeyBytes = decode(receipt.identity.signingKey);
   const keyId = createHash("sha256").update(signingKeyBytes).digest("hex");
   if (keyId !== receipt.recipientId) {

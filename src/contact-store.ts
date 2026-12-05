@@ -213,7 +213,16 @@ export function createContactStore(filePath: string): ContactStore {
         }
         return relay
           ? { ...contact, relay: true }
-          : { label: contact.label, publicIdentity: contact.publicIdentity };
+          : {
+              label: contact.label,
+              publicIdentity: contact.publicIdentity,
+              ...(contact.endpoint === undefined
+                ? {}
+                : { endpoint: structuredClone(contact.endpoint) }),
+              ...(contact.metrics === undefined
+                ? {}
+                : { metrics: { ...contact.metrics } })
+            };
       });
       persist(nextContacts);
       return true;
