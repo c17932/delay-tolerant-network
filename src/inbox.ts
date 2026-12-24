@@ -24,6 +24,9 @@ export interface InboxOptions {
   readonly maxEntries?: number;
   readonly maxBytes?: number;
   readonly now?: () => number;
+  /** Decides whether a message from an unbookmarked, self-introduced sender is accepted. */
+  readonly acceptUnknownSender?: (identity: PublicIdentity) => boolean;
+  readonly onSenderAccepted?: (identity: PublicIdentity) => void;
 }
 
 export interface MessageInbox {
@@ -167,27 +170,39 @@ export function createInbox(
         throw new Error("Inbox received an invalid message envelope");
       }
 
+      const { senderIdentity: introduction, ...bareEnvelope } = envelope;
       const existing = records.find((record) => record.packetId === packetId);
       if (existing !== undefined) {
-        if (JSON.stringify(existing.envelope) !== JSON.stringify(envelope)) {
+        if (JSON.stringify(existing.envelope) !== JSON.stringify(bareEnvelope)) {
           throw new Error("Packet ID was reused for a different message");
         }
         openMessage(recipient, existing.senderIdentity, existing.envelope);
         return existing;
       }
 
-      const contact = contacts.getById(envelope.senderId);
-      if (contact === undefined) {
-        throw new Error("Message sender is not bookmarked");
+      let senderIdentity = contacts.getById(envelope.senderId)?.publicIdentity;
+      const introduced = senderIdentity === undefined;
+      if (senderIdentity === undefined) {
+        if (
+          introduction === undefined ||
+          options.acceptUnknownSender?.(introduction) !== true
+        ) {
+          throw new Error("Message sender is not bookmarked");
+        }
+        validatePublicIdentity(introduction);
+        senderIdentity = introduction;
       }
-      openMessage(recipient, contact.publicIdentity, envelope);
+      openMessage(recipient, senderIdentity, envelope);
       const record: InboxRecord = {
         packetId,
-        senderIdentity: contact.publicIdentity,
-        envelope,
+        senderIdentity,
+        envelope: bareEnvelope,
         receivedAt: now()
       };
       commit([...records, record]);
+      if (introduced) {
+        options.onSenderAccepted?.(senderIdentity);
+      }
       return record;
     },
     has(packetId) {

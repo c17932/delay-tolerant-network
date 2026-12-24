@@ -9,7 +9,7 @@ with AES-256-GCM, and signed by the sender.
 
 This package implements cryptographic identity creation, encrypted identity
 persistence, public identity bookmarks, message sealing/opening, durable
-outbound and recipient inboxes, signed LAN discovery, bounded relay-first
+outbound and recipient inboxes, signed LAN discovery, bounded metric-ranked
 routing, authenticated TCP transport, and a managed node lifecycle API. The
 message crypto and queues are transport-independent so other adapters can be
 added without changing the identity scheme.
@@ -47,19 +47,15 @@ import { createContactStore } from "./src/index.js";
 
 const contacts = createContactStore("./contacts.json");
 contacts.add("alice", alicePublicIdentity);
-contacts.add("trusted relay", relayPublicIdentity, { relay: true });
+contacts.add("carol", carolPublicIdentity);
 
 const alice = contacts.get("alice");
 ```
 
-Relay permission is local policy: a peer is installed as a relay route only
-when its bookmark has `{ relay: true }`. Existing bookmarks default to direct
-routes. Change a saved role with `contacts.setRelay("trusted relay", true)`;
-changing a relay back to a direct contact preserves its saved endpoint and
-route metrics.
-trusted discovery applies role changes to active routes and restores previous
-routes when advertisements expire. Set a persistent endpoint with
-`contacts.setEndpoint("trusted relay", { host: "192.168.1.30", port: 4000 })`;
+There are no node roles: every trusted peer is an equal routing candidate, and
+any node may carry traffic for others. Which peer is used is decided purely by
+measured metrics. Set a persistent endpoint with
+`contacts.setEndpoint("carol", { host: "192.168.1.30", port: 4000 })`;
 the node installs saved endpoints at startup, so static routing also works
 without multicast discovery.
 Nodes persist smoothed latency and success-rate estimates with each contact
@@ -117,11 +113,12 @@ const discovery = await listenForTrustedPeers(
 discovery.publish({ host: "192.168.1.20", port: 4000 });
 ```
 
-Routing tries configured relays first, ranks peers within each route class using
-bounded latency, reliability, load, and carbon estimates, and then tries a
-direct recipient route. Each routed packet carries a fixed hop/expiry budget;
-failed attempts are persisted with that routing state for bounded retries.
-Relays forward the original encrypted envelope without decrypting it:
+Routing ranks every eligible peer by bounded latency, reliability, load, and
+carbon estimates, with no role or class distinctions, and tries the best-scoring
+routes first; the recipient's own route is always among the attempts. Each routed
+packet carries a fixed hop/expiry budget; failed attempts are persisted with that
+routing state for bounded retries.
+Forwarding nodes pass the original encrypted envelope on without decrypting it:
 
 ```ts
 import {
@@ -144,13 +141,12 @@ const server = await listenLocal(
   console.error,
   {
     identity: myIdentity,
-    authorizedPeerIds: trustedRelayIds,
+    authorizedPeerIds: trustedPeerIds,
     onRoutedPacket: (packet) => router.accept(packet)
   }
 );
 router.addRoute({
-  id: relayIdentityId,
-  kind: "relay",
+  id: peerIdentityId,
   endpoint: { host: "192.168.1.30", port: 4000 }
 });
 ```
@@ -257,9 +253,9 @@ The application sends complete messages, which can be delivered immediately or
 retained and forwarded when a peer becomes reachable.
 
 Contact bookmarks are loaded from `contacts.json` and authorize direct
-transport senders and discovered routes. Mark a trusted peer as a relay with
-`node.contacts.setRelay(label, true)`; its signed discovery advertisements then
-install relay-first routes. Discovery is opt-in: pass
+transport senders and discovered routes. Signed discovery
+advertisements from bookmarked peers install routes that are ranked by metrics
+like any other. Discovery is opt-in: pass
 `discovery: { interfaceAddress: "192.168.1.20" }` and an externally reachable
 `advertiseHost` to publish signed advertisements. `node.stop()` stops retries,
 closes discovery if enabled, and closes the listener; it is safe to call more
@@ -271,10 +267,45 @@ to disk, then atomically renamed into place; the containing directory is also
 flushed so the replacement survives a crash or power loss on filesystems that
 honor these sync operations.
 
-## Persistent internet relay
+## Pointing a node at any node
 
-For recipients behind NAT or firewalls, run a public node with a persistent
-relay-session listener. The relay must bookmark every client identity it will
+Nodes need no special roles and no pre-shared keys. Give a node the address of
+any other node and it greets it: both sides prove their identities, exchange
+where they can be reached, and swap lists of peers they know. Peers are then
+learned transitively, ranked by the same metrics as every other route, and
+messages queue and forward whenever a route becomes available.
+
+```ts
+const node = await startNode({
+  stateDirectory: "./state",
+  identityPassphrase,
+  advertiseHost: "203.0.113.5", // lets others reach you; omit if unreachable
+  peers: { bootstrap: [{ host: "198.51.100.7", port: 4000 }] }
+});
+await node.send(peerIdentityId, Buffer.from("hello")); // label or identity ID
+```
+
+Every message carries a self-authenticating introduction of its sender, so a
+recipient can verify and accept messages from senders it has never bookmarked.
+Policy is configurable through `peers`: `trust` (`"open"` default, `"known"`, or
+a function of the peer's public identity), `remember` (boolean or function),
+`forgetAfterMs` (drop remembered peers unheard for that long; bookmarks added
+with `contacts.add` are never dropped), `gossip`, and `maxLearnedPeers`.
+`node.connect(address)` greets a node at runtime. Met peers are remembered as
+"learned" contacts; `contacts.keep(labelOrId, newLabel?)` (CLI: `contact keep`)
+promotes one to a permanent bookmark. Messages for peers that are offline are
+stored in the outbox and delivered when a route returns. From the CLI use
+`DTN_BOOTSTRAP=host:port,...`, `DTN_TRUST`, `DTN_REMEMBER`,
+`DTN_FORGET_AFTER_MS`, or `npm run cli -- connect <state> <host> <port>`.
+
+Greeting and gossip run over TCP. Signed LAN discovery follows the same peer
+policy: strangers are admitted (and remembered) only when `trust` and
+`remember` allow it.
+
+## Persistent internet sessions
+
+For recipients behind NAT or firewalls, run a node with a persistent
+session listener enabled. That node must bookmark every client identity it will
 authorize. Clients create an authenticated outbound TCP session to that
 listener, so they do not need inbound ports open. The relay keeps its ordinary
 TCP route listener as well; clients send routed messages to that endpoint, and
@@ -307,7 +338,7 @@ const node = await startNode({
 ```
 
 The relay must bookmark Bob and the sender. The sender bookmarks Bob's
-identity, then bookmarks the relay as a relay and sets its ordinary TCP route.
+identity, then bookmarks the public node and sets its ordinary TCP route.
 Messages addressed to Bob can then be delivered through that relay when Bob's
 outbound session is active, or retained there until Bob reconnects. This is a
 configured relay service, not a global identity directory; clients still need
@@ -321,7 +352,7 @@ usual secret-management mechanism rather than a command-line argument.
 ```sh
 npm run cli -- init ./node-state
 npm run cli -- identity export ./node-state ./peer-public.json
-npm run cli -- contact add ./node-state relay ./peer-public.json --relay
+npm run cli -- contact add ./node-state relay ./peer-public.json
 npm run cli -- contact route ./node-state relay 192.168.1.30 4000
 npm run cli -- contact endpoint ./node-state relay ./relay-endpoint.json
 npm run cli -- contact list ./node-state
@@ -350,14 +381,15 @@ DTN_RELAY_ID=<relay-identity-id> npm run cli -- run ./bob-state
 ```
 
 Bookmark each client identity on the relay so its session can be authorized.
-The sender also needs a relay contact with an ordinary TCP route, marked
-`--relay`; the recipient needs no public endpoint.
+The sender also needs a contact for that node with an ordinary TCP route; the
+recipient needs no public endpoint. Any node can host sessions; no special
+role is configured.
 
 For the CLI, first bookmark the relay identity and set its ordinary TCP route,
 then save the session address once:
 
 ```sh
-npm run cli -- contact add ./bob-state relay ./relay-public.json --relay
+npm run cli -- contact add ./bob-state relay ./relay-public.json
 npm run cli -- contact route ./bob-state relay relay.example.net 4000
 npm run cli -- relay add ./bob-state relay relay.example.net 4500
 npm run cli -- run ./bob-state

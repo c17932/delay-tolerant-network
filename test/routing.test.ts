@@ -18,7 +18,7 @@ import {
 
 const relayId = "a".repeat(64);
 
-test("tries relay routes before direct delivery and scores routes by metrics", async () => {
+test("ranks all routes by metrics regardless of role", async () => {
   const directory = mkdtempSync(join(tmpdir(), "dtn-routing-"));
   try {
     const alice = createIdentity();
@@ -37,13 +37,11 @@ test("tries relay routes before direct delivery and scores routes by metrics", a
     );
     router.addRoute({
       id: bob.publicIdentity.id,
-      kind: "direct",
       endpoint: { host: "127.0.0.1", port: 4000 },
       metrics: { latencyMs: 1, successRate: 1, load: 0, carbonGramsPerMb: 0 }
     });
     router.addRoute({
       id: relayId,
-      kind: "relay",
       endpoint: { host: "127.0.0.1", port: 4001 },
       metrics: { latencyMs: 60_000, successRate: 0.1, load: 1, carbonGramsPerMb: 1000 }
     });
@@ -51,16 +49,16 @@ test("tries relay routes before direct delivery and scores routes by metrics", a
     const result = await router.send(envelope);
     assert.equal(result.status, "forwarded");
     if (result.status !== "forwarded") {
-      assert.fail("Expected relay forwarding");
+      assert.fail("Expected forwarding");
     }
-    assert.equal(result.via, relayId);
-    assert.deepEqual(attempts, [relayId]);
+    assert.equal(result.via, bob.publicIdentity.id);
+    assert.deepEqual(attempts, [bob.publicIdentity.id]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test("falls back to a direct route after relay failures", async () => {
+test("falls back to the recipient route after other route failures", async () => {
   const directory = mkdtempSync(join(tmpdir(), "dtn-routing-"));
   try {
     const alice = createIdentity();
@@ -72,7 +70,7 @@ test("falls back to a direct route after relay failures", async () => {
       createMessageQueue(join(directory, "outbox.json")),
       async (route) => {
         attempts.push(route.id);
-        if (route.kind === "relay") {
+        if (route.id === relayId) {
           throw new Error("relay unavailable");
         }
       },
@@ -81,12 +79,10 @@ test("falls back to a direct route after relay failures", async () => {
     );
     router.addRoute({
       id: relayId,
-      kind: "relay",
       endpoint: { host: "127.0.0.1", port: 4001 }
     });
     router.addRoute({
       id: bob.publicIdentity.id,
-      kind: "direct",
       endpoint: { host: "127.0.0.1", port: 4000 }
     });
 
@@ -108,11 +104,9 @@ test("persists decayed relay metrics and restores the better route order", async
     const reliableRelay = createIdentity();
     const contacts = createContactStore(join(directory, "contacts.json"));
     contacts.add("poor", poorRelay.publicIdentity, {
-      relay: true,
       metrics: { latencyMs: 1000, successRate: 0.8, load: 0.5, carbonGramsPerMb: 100 }
     });
     contacts.add("reliable", reliableRelay.publicIdentity, {
-      relay: true,
       metrics: { latencyMs: 1000, successRate: 0.8, load: 0.5, carbonGramsPerMb: 100 }
     });
     const attempts: string[] = [];
@@ -138,7 +132,6 @@ test("persists decayed relay metrics and restores the better route order", async
     for (const contact of contacts.list()) {
       router.addRoute({
         id: contact.publicIdentity.id,
-        kind: "relay",
         endpoint: { host: "127.0.0.1", port: 4000 },
         metrics: contact.metrics
       });
@@ -172,7 +165,6 @@ test("persists decayed relay metrics and restores the better route order", async
     for (const contact of persistedContacts.list()) {
       restartedRouter.addRoute({
         id: contact.publicIdentity.id,
-        kind: "relay",
         endpoint: { host: "127.0.0.1", port: 4000 },
         metrics: contact.metrics
       });
@@ -225,7 +217,6 @@ test("queues the bounded route state and retries after a route appears", async (
 
     router.addRoute({
       id: relayId,
-      kind: "relay",
       endpoint: { host: "127.0.0.1", port: 4001 }
     });
     online = true;
@@ -360,7 +351,6 @@ test("acknowledges durable custody and returns a signed delivery receipt", async
   );
   aliceRouter.addRoute({
     id: bob.publicIdentity.id,
-    kind: "direct",
     endpoint: { host: server.host, port: server.port }
   });
 
@@ -443,7 +433,6 @@ test("does not issue a delivery receipt when the recipient inbox cannot persist"
     );
     aliceRouter.addRoute({
       id: bob.publicIdentity.id,
-      kind: "direct",
       endpoint: { host: "127.0.0.1", port: 4000 }
     });
 
@@ -500,7 +489,6 @@ test("retains custody at an offline relay and returns the receipt on a later ret
     );
     aliceRouter.addRoute({
       id: relay.publicIdentity.id,
-      kind: "relay",
       endpoint: { host: "127.0.0.1", port: 4001 }
     });
 
@@ -513,7 +501,6 @@ test("retains custody at an offline relay and returns the receipt on a later ret
 
     relayRouter.addRoute({
       id: bob.publicIdentity.id,
-      kind: "direct",
       endpoint: { host: "127.0.0.1", port: 4002 }
     });
     time += 30_000;

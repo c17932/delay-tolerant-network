@@ -21,7 +21,7 @@ import {
   type TransportEndpoint
 } from "../src/index.js";
 
-test("initializes identities, exports public keys, bookmarks relays, and sends", async () => {
+test("initializes identities, exports public keys, bookmarks contacts, and sends", async () => {
   const directory = mkdtempSync(join(tmpdir(), "dtn-cli-"));
   const aliceDirectory = join(directory, "alice");
   const bobDirectory = join(directory, "bob");
@@ -59,7 +59,7 @@ test("initializes identities, exports public keys, bookmarks relays, and sends",
     assert.equal("encryptionPrivateKey" in publicIdentity, false);
 
     await runCli(
-      ["contact", "add", aliceDirectory, "bob relay", publicIdentityPath, "--relay"],
+      ["contact", "add", aliceDirectory, "bob relay", publicIdentityPath],
       environment,
       print
     );
@@ -83,7 +83,6 @@ test("initializes identities, exports public keys, bookmarks relays, and sends",
       }
     );
     await runCli(["contact", "list", aliceDirectory], environment, print);
-    assert.match(output.at(-1) ?? "", /"relay": true/);
     assert.match(output.at(-1) ?? "", /"port": 4001/);
 
     await runCli(

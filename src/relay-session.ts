@@ -30,7 +30,7 @@ export interface RelaySessionServerOptions {
   readonly identity: Identity;
   readonly host?: string;
   readonly port: number;
-  readonly isPeerAuthorized: (identityId: string) => boolean;
+  readonly isPeerAuthorized: (identityId: string, identity: PublicIdentity) => boolean;
   readonly onPeerConnected: (identityId: string) => void;
   readonly onPeerDisconnected: (identityId: string) => void;
   readonly onError: (error: Error) => void;
@@ -376,7 +376,7 @@ export async function listenForRelaySessions(
         }
         const peerIdentity = value.identity as unknown as PublicIdentity;
         validatePublicIdentity(peerIdentity);
-        if (!options.isPeerAuthorized(peerIdentity.id)) {
+        if (!options.isPeerAuthorized(peerIdentity.id, peerIdentity)) {
           throw new Error("Relay session peer is not authorized");
         }
         if (!verifySignature(

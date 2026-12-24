@@ -41,7 +41,6 @@ export interface RouteMetrics {
 export interface RouterRoute {
   readonly id: string;
   readonly endpoint: TransportEndpoint;
-  readonly kind: "relay" | "direct";
   readonly metrics?: Partial<RouteMetrics>;
 }
 
@@ -181,7 +180,6 @@ function validateRoute(route: RouterRoute): void {
   if (
     typeof route.id !== "string" ||
     route.id.length === 0 ||
-    (route.kind !== "relay" && route.kind !== "direct") ||
     !isTransportEndpoint(route.endpoint)
   ) {
     throw new Error("Router route is invalid");
@@ -311,24 +309,15 @@ export function createRouter(
       hops: packet.hops + 1,
       visited: [...packet.visited, identityId]
     };
-    const available = [...routes.values()].filter((entry) =>
-      !packet.visited.includes(entry.route.id) &&
-      (entry.route.kind === "relay" || entry.route.id === packet.recipientId)
-    );
-    const relayCandidates = available
-      .filter((entry) => entry.route.kind === "relay")
+    const ranked = [...routes.values()]
+      .filter((entry) => !packet.visited.includes(entry.route.id))
       .sort((a, b) => score(a) - score(b));
-    const directCandidates = available
-      .filter((entry) => entry.route.kind === "direct")
-      .sort((a, b) => score(a) - score(b));
-    const relaySlots = directCandidates.length > 0 && maxRouteAttempts > 1
-      ? maxRouteAttempts - 1
-      : maxRouteAttempts;
-    const candidates = [
-      ...relayCandidates.slice(0, relaySlots),
-      ...directCandidates.slice(0, maxRouteAttempts - Math.min(relayCandidates.length, relaySlots))
-    ];
-    let lastError = "No eligible relay or direct route";
+    const candidates = ranked.slice(0, maxRouteAttempts);
+    const recipientRoute = ranked.find((entry) => entry.route.id === packet.recipientId);
+    if (recipientRoute !== undefined && !candidates.includes(recipientRoute)) {
+      candidates[candidates.length - 1] = recipientRoute;
+    }
+    let lastError = "No eligible route";
 
     for (const candidate of candidates) {
       const startedAt = now();
@@ -343,7 +332,7 @@ export function createRouter(
             acknowledgement.authenticatedPeerId !== candidate.route.id
           )
         ) {
-          throw new Error("Relay returned an invalid custody acknowledgement");
+          throw new Error("Peer returned an invalid custody acknowledgement");
         }
         let receipt: DeliveryReceipt | undefined;
         if (acknowledgement?.receipt !== undefined) {

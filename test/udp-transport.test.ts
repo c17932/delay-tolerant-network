@@ -251,7 +251,6 @@ test("falls back to TCP when UDP is unreachable or the datagram is oversized", a
 
     aliceNode.router.addRoute({
       id: bobIdentity.publicIdentity.id,
-      kind: "direct",
       endpoint: bobEndpoint.address.tcp
     });
     const tcpRouteOutcome = await aliceNode.send("bob", Buffer.from("TCP route"));
@@ -269,7 +268,6 @@ test("falls back to TCP when UDP is unreachable or the datagram is oversized", a
     };
     aliceNode.router.addRoute({
       id: bobIdentity.publicIdentity.id,
-      kind: "direct",
       endpoint: unavailableUdpEndpoint
     });
     const tcpFallbackOutcome = await aliceNode.send(

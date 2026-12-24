@@ -5,6 +5,7 @@ import { loadIdentity, sealMessage } from "./index.js";
 import { acquireStateLock } from "./state-lock.js";
 import { createContactStore } from "./contact-store.js";
 import { createInbox } from "./inbox.js";
+import { createPeerManager, type PeerManager, type PeerOptions } from "./peer-manager.js";
 import { createMessageQueue } from "./message-queue.js";
 import {
   listenForTrustedPeers,
@@ -32,7 +33,7 @@ import {
 import type { ContactStore } from "./contact-store.js";
 import type { InboxRecord, MessageInbox } from "./inbox.js";
 import type { MessageQueue } from "./message-queue.js";
-import type { Identity, MessageEnvelope } from "./index.js";
+import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
 import type { LocalAddress, TransportEndpoint } from "./transport-types.js";
 
 export interface NodeOptions {
@@ -43,6 +44,7 @@ export interface NodeOptions {
     readonly port?: number;
   };
   readonly advertiseHost?: string;
+  readonly peers?: PeerOptions;
   readonly discovery?: DiscoveryOptions | false;
   readonly relaySessions?: {
     readonly server?: {
@@ -77,6 +79,8 @@ export interface DtnNode {
   readonly inbox: MessageInbox;
   readonly queue: MessageQueue;
   readonly router: Router;
+  /** Greets the node listening at an address, learning who it is. */
+  connect(address: LocalAddress): Promise<PublicIdentity>;
   readonly discovery?: TrustedPeerDiscovery;
   readonly relaySessionAddress?: LocalAddress;
   readonly relaySessionConnected: boolean;
@@ -131,7 +135,11 @@ async function startLockedNode(
   );
   const contacts = createContactStore(join(options.stateDirectory, "contacts.json"));
   const queue = createMessageQueue(join(options.stateDirectory, "outbox.json"));
-  const inbox = createInbox(join(options.stateDirectory, "inbox.json"), identity, contacts);
+  let peers: PeerManager | undefined;
+  const inbox = createInbox(join(options.stateDirectory, "inbox.json"), identity, contacts, {
+    acceptUnknownSender: (sender) => peers?.acceptSender(sender) === true,
+    onSenderAccepted: (sender) => peers?.rememberSender(sender)
+  });
   const transport = options.transport ?? tcpTransport;
   const onError = options.onError ?? defaultErrorHandler;
   let relaySessionServer: RelaySessionServer | undefined;
@@ -198,7 +206,6 @@ async function startLockedNode(
     if (contact.endpoint !== undefined) {
       router.addRoute({
         id: contact.publicIdentity.id,
-        kind: contact.relay === true ? "relay" : "direct",
         endpoint: contact.endpoint,
         metrics: contact.metrics
       });
@@ -211,12 +218,31 @@ async function startLockedNode(
     onError,
     {
       identity,
-      isPeerAuthorized: (identityId) => contacts.getById(identityId) !== undefined,
+      isPeerAuthorized: (_identityId, peer) => peers?.admit(peer) === true,
+      onHello: (peer, hello) => peers?.handleHello(peer, hello) ?? { peers: [] },
       onRoutedPacket: (packet) => router.accept(packet),
       ...(options.listen?.host === undefined ? {} : { host: options.listen.host }),
       ...(options.listen?.port === undefined ? {} : { port: options.listen.port })
     }
   );
+
+  peers = createPeerManager(
+    {
+      identity,
+      contacts,
+      router,
+      selfEndpoint: () =>
+        options.advertiseHost === undefined || server.tcpAddress === undefined
+          ? undefined
+          : {
+              transport: "tcp",
+              address: { host: options.advertiseHost, port: server.tcpAddress.port }
+            },
+      onError
+    },
+    options.peers
+  );
+  const peerManager = peers;
 
   let discovery: TrustedPeerDiscovery | undefined;
   let retryWorker: RetryWorker | undefined;
@@ -225,7 +251,7 @@ async function startLockedNode(
       relaySessionServer = await listenForRelaySessions({
         ...options.relaySessions.server,
         identity,
-        isPeerAuthorized: (identityId) => contacts.getById(identityId) !== undefined,
+        isPeerAuthorized: (_identityId, peer) => peers?.admit(peer) === true,
         onPeerConnected: (identityId) => {
           const contact = contacts.getById(identityId);
           if (contact === undefined) {
@@ -234,8 +260,7 @@ async function startLockedNode(
           if (!router.listRoutes().some((route) => route.id === identityId)) {
             router.addRoute({
               id: identityId,
-              kind: contact.relay === true ? "relay" : "direct",
-              endpoint: relaySessionEndpoint(identityId)
+                    endpoint: relaySessionEndpoint(identityId)
             });
             sessionOnlyRoutes.add(identityId);
           }
@@ -273,7 +298,8 @@ async function startLockedNode(
         contacts,
         router,
         onError,
-        discoveryConfig.options
+        discoveryConfig.options,
+        (peer) => peerManager.admit(peer)
       );
       discovery.publish(
         {
@@ -288,6 +314,7 @@ async function startLockedNode(
       onError: options.retryWorker?.onError ?? onError
     });
   } catch (error) {
+    peerManager.close();
     retryWorker?.stop();
     const cleanupErrors: unknown[] = [];
     if (discovery !== undefined) {
@@ -333,6 +360,7 @@ async function startLockedNode(
     inbox,
     queue,
     router,
+    connect: (address) => peerManager.greet(address),
     ...(discovery === undefined ? {} : { discovery }),
     ...(relaySessionServer === undefined
       ? {}
@@ -341,7 +369,7 @@ async function startLockedNode(
       return relaySessionClient?.connected === true;
     },
     async send(contactLabel, plaintext) {
-      const contact = contacts.get(contactLabel);
+      const contact = contacts.get(contactLabel) ?? contacts.getById(contactLabel);
       if (contact === undefined) {
         throw new Error(`Recipient contact is not bookmarked: ${contactLabel}`);
       }
@@ -376,6 +404,7 @@ async function startLockedNode(
     stop() {
       if (stopPromise === undefined) {
         stopPromise = (async () => {
+          peerManager.close();
           retryWorker?.stop();
           const cleanupErrors: unknown[] = [];
           if (relaySessionClient !== undefined) {

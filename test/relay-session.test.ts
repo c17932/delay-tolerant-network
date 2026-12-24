@@ -88,7 +88,6 @@ test("buffers for offline peers and reconnects persistent relay sessions", async
     const relaySessionAddress = relayNode.relaySessionAddress;
     assert.ok(relaySessionAddress);
     aliceContacts.add("relay", relayIdentity.publicIdentity, {
-      relay: true,
       endpoint: relayNode.address
     });
     aliceNode = await startNode({
