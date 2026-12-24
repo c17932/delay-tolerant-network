@@ -90,7 +90,7 @@ test("keeps contact state unchanged and cleans up when atomic persistence fails"
   }
 });
 
-test("persists relay permissions and supports changing a contact's relay role", () => {
+test("persists contact endpoints and supports clearing them", () => {
   const directory = mkdtempSync(join(tmpdir(), "dtn-contacts-"));
   const filePath = join(directory, "contacts.json");
 
@@ -99,55 +99,17 @@ test("persists relay permissions and supports changing a contact's relay role", 
     const bob = createIdentity();
     const store = createContactStore(filePath);
     store.add("Alice", alice.publicIdentity);
-    store.add("Bob", bob.publicIdentity, { relay: true });
+    store.add("Bob", bob.publicIdentity);
 
-    assert.equal(store.get("Alice")?.relay, undefined);
-    assert.equal(store.get("Bob")?.relay, true);
     assert.equal(store.setEndpoint("Bob", { host: "127.0.0.1", port: 4000 }), true);
     assert.deepEqual(store.get("Bob")?.endpoint, { host: "127.0.0.1", port: 4000 });
     assert.equal(store.setEndpoint("Bob", { host: "127.0.0.1", port: 4000 }), false);
-    assert.equal(store.setRelay("Alice", true), true);
-    assert.equal(store.get("Alice")?.relay, true);
-    assert.equal(store.setRelay("Alice", true), false);
-    assert.equal(store.setRelay("Missing", true), false);
 
     const reloaded = createContactStore(filePath);
-    assert.equal(reloaded.get("Alice")?.relay, true);
-    assert.equal(reloaded.get("Bob")?.relay, true);
     assert.deepEqual(reloaded.get("Bob")?.endpoint, { host: "127.0.0.1", port: 4000 });
-    assert.equal(reloaded.setRelay("Alice", false), true);
     assert.equal(reloaded.setEndpoint("Bob"), true);
     assert.equal(reloaded.setEndpoint("Missing"), false);
-    assert.equal(createContactStore(filePath).get("Alice")?.relay, undefined);
     assert.equal(createContactStore(filePath).get("Bob")?.endpoint, undefined);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("preserves endpoint and route metrics when removing relay permission", () => {
-  const directory = mkdtempSync(join(tmpdir(), "dtn-contacts-"));
-  const filePath = join(directory, "contacts.json");
-
-  try {
-    const identity = createIdentity();
-    const store = createContactStore(filePath);
-    const endpoint = { host: "127.0.0.1", port: 4000 };
-    const metrics = { latencyMs: 12, successRate: 0.9 };
-    store.add("relay", identity.publicIdentity, {
-      relay: true,
-      endpoint,
-      metrics
-    });
-
-    assert.equal(store.setRelay("relay", false), true);
-    assert.deepEqual(store.get("relay"), {
-      label: "relay",
-      publicIdentity: identity.publicIdentity,
-      endpoint,
-      metrics
-    });
-    assert.deepEqual(createContactStore(filePath).get("relay"), store.get("relay"));
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

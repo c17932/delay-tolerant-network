@@ -9,13 +9,14 @@ import { validatePublicIdentity } from "./index.js";
 export interface Contact {
   readonly label: string;
   readonly publicIdentity: PublicIdentity;
-  readonly relay?: boolean;
   readonly endpoint?: TransportEndpoint;
   readonly metrics?: Partial<RouteMetrics>;
+  /** Set when the node picked this peer up itself rather than being told to bookmark it. */
+  readonly learned?: boolean;
+  readonly lastSeenAt?: number;
 }
 
 export interface ContactOptions {
-  readonly relay?: boolean;
   readonly endpoint?: TransportEndpoint;
   readonly metrics?: Partial<RouteMetrics>;
 }
@@ -29,10 +30,18 @@ type MutableRouteMetrics = {
   -readonly [Key in keyof RouteMetrics]?: RouteMetrics[Key];
 };
 
+const LAST_SEEN_RESOLUTION_MS = 60_000;
+
 export interface ContactStore {
   readonly filePath: string;
   add(label: string, publicIdentity: PublicIdentity, options?: ContactOptions): Contact;
-  setRelay(label: string, relay: boolean): boolean;
+  learn(
+    publicIdentity: PublicIdentity,
+    options?: { readonly endpoint?: TransportEndpoint; readonly now?: number }
+  ): Contact;
+  forgetLearned(lastSeenBefore: number): readonly Contact[];
+  /** Promotes a met peer (by label or identity ID) to a permanent bookmark, optionally renaming it. */
+  keep(labelOrId: string, newLabel?: string): Contact | undefined;
   setEndpoint(label: string, endpoint?: TransportEndpoint): boolean;
   setMetrics(label: string, metrics: Partial<RouteMetrics>): boolean;
   remove(label: string): boolean;
@@ -120,7 +129,8 @@ export function loadContacts(filePath: string): readonly Contact[] {
       !("publicIdentity" in item) ||
       typeof item.publicIdentity !== "object" ||
       item.publicIdentity === null ||
-      "relay" in item && typeof item.relay !== "boolean" ||
+      "learned" in item && typeof item.learned !== "boolean" ||
+      "lastSeenAt" in item && !Number.isFinite(item.lastSeenAt) ||
       "endpoint" in item && !isTransportEndpoint(item.endpoint) ||
       "metrics" in item && item.metrics !== undefined &&
         (typeof item.metrics !== "object" || item.metrics === null)
@@ -143,7 +153,8 @@ export function loadContacts(filePath: string): readonly Contact[] {
     contacts.push({
       label,
       publicIdentity: identity,
-      ...("relay" in item && item.relay === true ? { relay: true } : {}),
+      ...("learned" in item && item.learned === true ? { learned: true } : {}),
+      ...("lastSeenAt" in item ? { lastSeenAt: item.lastSeenAt as number } : {}),
       ...("endpoint" in item && isTransportEndpoint(item.endpoint)
         ? { endpoint: structuredClone(item.endpoint) }
         : {}),
@@ -191,7 +202,6 @@ export function createContactStore(filePath: string): ContactStore {
       const contact: Contact = {
         label: normalizedLabel,
         publicIdentity,
-        ...(options.relay === true ? { relay: true } : {}),
         ...(options.endpoint === undefined
           ? {}
           : { endpoint: structuredClone(options.endpoint) }),
@@ -200,32 +210,77 @@ export function createContactStore(filePath: string): ContactStore {
       persist([...contacts, contact]);
       return contact;
     },
-    setRelay(label, relay) {
-      const key = labelKey(label);
-      const existing = contacts.find((contact) => labelKey(contact.label) === key);
-      if (existing === undefined || (existing.relay === true) === relay) {
-        return false;
+    learn(publicIdentity, options = {}) {
+      validatePublicIdentity(publicIdentity);
+      if (options.endpoint !== undefined && !isTransportEndpoint(options.endpoint)) {
+        throw new Error("Contact route endpoint is invalid");
       }
-
-      const nextContacts = contacts.map((contact) => {
-        if (labelKey(contact.label) !== key) {
-          return contact;
+      const time = options.now ?? Date.now();
+      const existing = contacts.find((contact) => contact.publicIdentity.id === publicIdentity.id);
+      if (existing !== undefined) {
+        const endpointChanged = options.endpoint !== undefined && (
+          existing.endpoint === undefined ||
+          existing.learned === true && !isDeepStrictEqual(existing.endpoint, options.endpoint)
+        );
+        const stale = existing.lastSeenAt === undefined ||
+          time - existing.lastSeenAt >= LAST_SEEN_RESOLUTION_MS;
+        if (!endpointChanged && !stale) {
+          return existing;
         }
-        return relay
-          ? { ...contact, relay: true }
-          : {
-              label: contact.label,
-              publicIdentity: contact.publicIdentity,
-              ...(contact.endpoint === undefined
-                ? {}
-                : { endpoint: structuredClone(contact.endpoint) }),
-              ...(contact.metrics === undefined
-                ? {}
-                : { metrics: { ...contact.metrics } })
-            };
-      });
-      persist(nextContacts);
-      return true;
+        const updated: Contact = {
+          ...existing,
+          lastSeenAt: time,
+          ...(endpointChanged ? { endpoint: structuredClone(options.endpoint!) } : {})
+        };
+        persist(contacts.map((contact) => contact === existing ? updated : contact));
+        return updated;
+      }
+      let length = 12;
+      while (
+        length < publicIdentity.id.length &&
+        contacts.some((contact) => labelKey(contact.label) === `peer-${publicIdentity.id.slice(0, length)}`)
+      ) {
+        length += 4;
+      }
+      const contact: Contact = {
+        label: `peer-${publicIdentity.id.slice(0, length)}`,
+        publicIdentity,
+        learned: true,
+        lastSeenAt: time,
+        ...(options.endpoint === undefined
+          ? {}
+          : { endpoint: structuredClone(options.endpoint) })
+      };
+      persist([...contacts, contact]);
+      return contact;
+    },
+    keep(labelOrId, newLabel) {
+      const existing = contacts.find((contact) =>
+        contact.publicIdentity.id === labelOrId || labelKey(contact.label) === labelKey(labelOrId)
+      );
+      if (existing === undefined) {
+        return undefined;
+      }
+      const label = newLabel === undefined ? existing.label : normalizeLabel(newLabel);
+      if (
+        labelKey(label) !== labelKey(existing.label) &&
+        contacts.some((contact) => labelKey(contact.label) === labelKey(label))
+      ) {
+        throw new Error("A contact with this label already exists");
+      }
+      const { learned: _learned, ...rest } = existing;
+      const kept: Contact = { ...rest, label };
+      persist(contacts.map((contact) => contact === existing ? kept : contact));
+      return kept;
+    },
+    forgetLearned(lastSeenBefore) {
+      const forgotten = contacts.filter((contact) =>
+        contact.learned === true && (contact.lastSeenAt ?? 0) < lastSeenBefore
+      );
+      if (forgotten.length > 0) {
+        persist(contacts.filter((contact) => !forgotten.includes(contact)));
+      }
+      return forgotten;
     },
     setMetrics(label, metrics) {
       const key = labelKey(label);

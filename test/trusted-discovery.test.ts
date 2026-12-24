@@ -21,7 +21,7 @@ test("installs only bookmarked advertisements and restores/expunges routes", () 
     const mallory = createIdentity();
     const carol = createIdentity();
     const contacts = createContactStore(join(directory, "contacts.json"));
-    contacts.add("Alice", alice.publicIdentity, { relay: true });
+    contacts.add("Alice", alice.publicIdentity);
     contacts.add("Carol", carol.publicIdentity);
     const router = createRouter(
       bob,
@@ -32,7 +32,6 @@ test("installs only bookmarked advertisements and restores/expunges routes", () 
     );
     const priorRoute = {
       id: alice.publicIdentity.id,
-      kind: "direct" as const,
       endpoint: { host: "192.168.1.9", port: 4000 }
     };
     router.addRoute(priorRoute);
@@ -75,22 +74,18 @@ test("installs only bookmarked advertisements and restores/expunges routes", () 
     );
 
     assert.equal(manager.accept(trustedAdvertisement), true);
-    assert.equal(router.listRoutes().find((route) => route.id === alice.publicIdentity.id)?.kind, "relay");
+    assert.ok(router.listRoutes().some((route) => route.id === alice.publicIdentity.id));
     assert.deepEqual(
       router.listRoutes().find((route) => route.id === alice.publicIdentity.id)?.endpoint,
       udpTcpEndpoint
     );
     assert.equal(manager.accept(directAdvertisement), true);
-    assert.equal(router.listRoutes().find((route) => route.id === carol.publicIdentity.id)?.kind, "direct");
+    assert.ok(router.listRoutes().some((route) => route.id === carol.publicIdentity.id));
     assert.equal(manager.accept(untrustedAdvertisement), false);
     assert.equal(router.listRoutes().some((route) => route.id === mallory.publicIdentity.id), false);
 
-    assert.equal(contacts.setRelay("Alice", false), true);
-    manager.prune();
-    assert.equal(router.listRoutes().find((route) => route.id === alice.publicIdentity.id)?.kind, "direct");
-    assert.equal(contacts.setRelay("Alice", true), true);
-    manager.prune();
-    assert.equal(router.listRoutes().find((route) => route.id === alice.publicIdentity.id)?.kind, "relay");
+    assert.ok(router.listRoutes().some((route) => route.id === alice.publicIdentity.id));
+    assert.ok(router.listRoutes().some((route) => route.id === alice.publicIdentity.id));
 
     time = 1200;
     manager.prune();

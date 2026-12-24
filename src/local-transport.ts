@@ -10,7 +10,7 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
 import type { DeliveryReceipt } from "./message-queue.js";
 import type { RoutedPacket } from "./routing.js";
-import type { LocalAddress } from "./transport-types.js";
+import { isTransportEndpoint, type LocalAddress, type TransportEndpoint } from "./transport-types.js";
 
 export type { LocalAddress } from "./transport-types.js";
 
@@ -22,13 +22,30 @@ export interface TransportListenOptions {
   readonly port?: number;
   readonly identity: Identity;
   readonly authorizedPeerIds?: readonly string[];
-  readonly isPeerAuthorized?: (identityId: string) => boolean;
+  readonly isPeerAuthorized?: (identityId: string, identity: PublicIdentity) => boolean;
+  readonly onHello?: (
+    peer: PublicIdentity,
+    hello: HelloPayload
+  ) => HelloPayload | Promise<HelloPayload>;
   readonly maxRoutedPacketsPerMinutePerPeer?: number;
   readonly maxConcurrentRoutedPacketsPerPeer?: number;
   readonly onRoutedPacket?: (
     packet: RoutedPacket
   ) => RoutedAcknowledgement | Promise<RoutedAcknowledgement>;
 }
+
+export interface PeerHint {
+  readonly identity: PublicIdentity;
+  readonly endpoint: TransportEndpoint;
+}
+
+/** A self-introduction: where the sender can be reached plus peers it knows about. */
+export interface HelloPayload {
+  readonly endpoint?: TransportEndpoint;
+  readonly peers: readonly PeerHint[];
+}
+
+export const MAX_HELLO_PEERS = 32;
 
 export type LocalServerOptions = TransportListenOptions;
 
@@ -37,6 +54,7 @@ export interface RoutedAcknowledgement {
   readonly packetId: string;
   readonly authenticatedPeerId?: string;
   readonly receipt?: DeliveryReceipt;
+  readonly hello?: HelloPayload;
   readonly identity?: PublicIdentity;
   readonly nonce?: string;
   readonly signature?: string;
@@ -62,6 +80,7 @@ interface AcknowledgementPayload {
   readonly identity: PublicIdentity;
   readonly nonce: string;
   readonly receipt?: DeliveryReceipt;
+  readonly hello?: HelloPayload;
 }
 
 interface PeerAdmissionBucket {
@@ -97,8 +116,8 @@ function validatePublicIdentity(identity: PublicIdentity): KeyObject {
 }
 
 function authenticationPayload(
-  kind: "envelope" | "routed",
-  payload: MessageEnvelope | RoutedPacket,
+  kind: "envelope" | "routed" | "hello",
+  payload: MessageEnvelope | RoutedPacket | HelloPayload,
   requestId: string,
   identityId: string,
   nonce: string
@@ -167,9 +186,34 @@ function frameAuthenticatedEnvelope(
   })));
 }
 
+function parseHello(value: unknown): HelloPayload {
+  if (typeof value !== "object" || value === null || !("peers" in value) || !Array.isArray(value.peers)) {
+    throw new Error("Received an invalid hello");
+  }
+  const endpoint = "endpoint" in value && isTransportEndpoint(value.endpoint)
+    ? value.endpoint
+    : undefined;
+  const peers: PeerHint[] = [];
+  for (const hint of value.peers.slice(0, MAX_HELLO_PEERS) as unknown[]) {
+    if (
+      typeof hint === "object" &&
+      hint !== null &&
+      "identity" in hint &&
+      typeof hint.identity === "object" &&
+      hint.identity !== null &&
+      "endpoint" in hint &&
+      isTransportEndpoint(hint.endpoint)
+    ) {
+      peers.push({ identity: hint.identity as PublicIdentity, endpoint: hint.endpoint });
+    }
+  }
+  return { ...(endpoint === undefined ? {} : { endpoint }), peers };
+}
+
 function parseFrame(
   payload: Buffer
-): { readonly kind: "envelope"; readonly envelope: MessageEnvelope; readonly requestId: string; readonly authentication: RoutedAuthentication } |
+): { readonly kind: "hello"; readonly hello: HelloPayload; readonly requestId: string; readonly authentication: RoutedAuthentication } |
+  { readonly kind: "envelope"; readonly envelope: MessageEnvelope; readonly requestId: string; readonly authentication: RoutedAuthentication } |
   {
     readonly kind: "routed";
     readonly packet: RoutedPacket;
@@ -181,12 +225,13 @@ function parseFrame(
     typeof value === "object" &&
     value !== null &&
     "kind" in value &&
-    (value.kind === "routed" || value.kind === "envelope") &&
+    (value.kind === "routed" || value.kind === "envelope" || value.kind === "hello") &&
     "requestId" in value &&
     typeof value.requestId === "string" &&
     value.requestId.length > 0 &&
     value.requestId.length <= 128 &&
-    (value.kind === "routed" && "packet" in value && typeof value.packet === "object" && value.packet !== null ||
+    (value.kind === "hello" && "hello" in value && typeof value.hello === "object" && value.hello !== null ||
+      value.kind === "routed" && "packet" in value && typeof value.packet === "object" && value.packet !== null ||
       value.kind === "envelope" && "envelope" in value && typeof value.envelope === "object" && value.envelope !== null) &&
     "authentication" in value &&
     typeof value.authentication === "object" &&
@@ -199,6 +244,14 @@ function parseFrame(
     "signature" in value.authentication &&
     typeof value.authentication.signature === "string"
   ) {
+    if (value.kind === "hello" && "hello" in value) {
+      return {
+        kind: "hello",
+        hello: parseHello(value.hello),
+        requestId: value.requestId,
+        authentication: value.authentication as RoutedAuthentication
+      };
+    }
     if (value.kind === "envelope" && "envelope" in value) {
       return {
         kind: "envelope",
@@ -233,14 +286,14 @@ function receiveFrames(
   const maxConcurrentPerPeer = options.maxConcurrentRoutedPacketsPerPeer ?? 4;
 
   const authorizeRequest = (
-    kind: "envelope" | "routed",
-    payload: MessageEnvelope | RoutedPacket,
+    kind: "envelope" | "routed" | "hello",
+    payload: MessageEnvelope | RoutedPacket | HelloPayload,
     requestId: string,
     authentication: RoutedAuthentication
   ): { readonly peerId: string; readonly bucket: PeerAdmissionBucket } => {
     const signingKey = validatePublicIdentity(authentication.identity);
     const peerId = authentication.identity.id;
-    const authorized = options.isPeerAuthorized?.(peerId) ?? authorizedPeerIds.has(peerId);
+    const authorized = options.isPeerAuthorized?.(peerId, authentication.identity) ?? authorizedPeerIds.has(peerId);
     if (!authorized) {
       throw new Error("Peer identity is not authorized for routed delivery");
     }
@@ -280,7 +333,9 @@ function receiveFrames(
     message: ReturnType<typeof parseFrame>
   ): Promise<RoutedAcknowledgement> => {
     const requestId = message.requestId;
-    const payload = message.kind === "routed" ? message.packet : message.envelope;
+    const payload = message.kind === "routed"
+      ? message.packet
+      : message.kind === "hello" ? message.hello : message.envelope;
     const { peerId, bucket } = authorizeRequest(
       message.kind,
       payload,
@@ -289,7 +344,13 @@ function receiveFrames(
     );
     try {
       let receipt: DeliveryReceipt | undefined;
-      if (message.kind === "routed") {
+      let hello: HelloPayload | undefined;
+      if (message.kind === "hello") {
+        if (!options.onHello) {
+          throw new Error("Transport has no hello handler");
+        }
+        hello = parseHello(await options.onHello(message.authentication.identity, message.hello));
+      } else if (message.kind === "routed") {
         if (!options.onRoutedPacket) {
           throw new Error("Routed transport has no packet handler");
         }
@@ -314,13 +375,15 @@ function receiveFrames(
         packetId: requestId,
         identity: options.identity.publicIdentity,
         nonce: message.authentication.nonce,
-        ...(receipt === undefined ? {} : { receipt })
+        ...(receipt === undefined ? {} : { receipt }),
+        ...(hello === undefined ? {} : { hello })
       };
       return {
         accepted: true,
         packetId: requestId,
         authenticatedPeerId: peerId,
         ...(receipt === undefined ? {} : { receipt }),
+        ...(hello === undefined ? {} : { hello }),
         identity: acknowledgement.identity,
         nonce: acknowledgement.nonce,
         signature: encode(sign(null, acknowledgementPayload(acknowledgement), options.identity.signingPrivateKey))
@@ -509,6 +572,38 @@ export function sendLocalRoutedPacket(
   });
 }
 
+/** Introduces this node to whatever node answers at the address; the peer's identity is learned, not pinned. */
+export async function sendLocalHello(
+  address: LocalAddress,
+  hello: HelloPayload,
+  identity: Identity,
+  expectedPeerId?: string
+): Promise<{ readonly peer: PublicIdentity; readonly hello: HelloPayload }> {
+  validatePublicIdentity(identity.publicIdentity);
+  const requestId = encode(randomBytes(16));
+  const nonce = encode(randomBytes(32));
+  const authentication: RoutedAuthentication = {
+    identity: identity.publicIdentity,
+    nonce,
+    signature: encode(sign(
+      null,
+      authenticationPayload("hello", hello, requestId, identity.publicIdentity.id, nonce),
+      identity.signingPrivateKey
+    ))
+  };
+  const frame = framePayload(Buffer.from(JSON.stringify({
+    kind: "hello",
+    requestId,
+    hello,
+    authentication
+  })));
+  const acknowledgement = await sendFrame(address, frame, requestId, expectedPeerId, nonce);
+  if (acknowledgement?.identity === undefined || acknowledgement.hello === undefined) {
+    throw new Error("Remote peer returned an invalid hello acknowledgement");
+  }
+  return { peer: acknowledgement.identity, hello: acknowledgement.hello };
+}
+
 function sendFrame(
   address: LocalAddress,
   frame: Buffer,
@@ -550,8 +645,8 @@ function sendFrame(
           throw new Error("Remote peer did not acknowledge the message");
         }
         if (expectedPacketId !== undefined) {
-          if (expectedPeerId === undefined || expectedNonce === undefined) {
-            throw new Error("Routed acknowledgement validation requires a peer and nonce");
+          if (expectedNonce === undefined) {
+            throw new Error("Routed acknowledgement validation requires a nonce");
           }
           if (
             !("packetId" in ack) ||
@@ -570,7 +665,7 @@ function sendFrame(
             throw new Error("Received an invalid routed-message acknowledgement");
           }
           const peerIdentity = ack.identity as PublicIdentity;
-          if (peerIdentity.id !== expectedPeerId) {
+          if (expectedPeerId !== undefined && peerIdentity.id !== expectedPeerId) {
             throw new Error("Routed acknowledgement came from an unexpected peer");
           }
           const peerSigningKey = validatePublicIdentity(peerIdentity);
@@ -583,6 +678,11 @@ function sendFrame(
             ...(
               "receipt" in ack && ack.receipt !== undefined
                 ? { receipt: ack.receipt as DeliveryReceipt }
+                : {}
+            ),
+            ...(
+              "hello" in ack && ack.hello !== undefined
+                ? { hello: ack.hello as HelloPayload }
                 : {}
             )
           };
@@ -598,10 +698,16 @@ function sendFrame(
             accepted: true,
             packetId: expectedPacketId,
             authenticatedPeerId: peerIdentity.id,
+            identity: peerIdentity,
             ...(
               "receipt" in ack && ack.receipt !== undefined
                 ? { receipt: ack.receipt as DeliveryReceipt }
                 : {}
+            ),
+            ...(
+              unsignedAcknowledgement.hello === undefined
+                ? {}
+                : { hello: parseHello(unsignedAcknowledgement.hello) }
             )
           });
         } else {

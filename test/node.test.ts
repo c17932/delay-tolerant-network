@@ -214,11 +214,7 @@ test("retries real TCP relay custody after recipient and relay restarts", async 
   saveIdentity(bobIdentity, join(bobDirectory, "identity.json"), passphrase);
   const aliceContacts = createContactStore(join(aliceDirectory, "contacts.json"));
   aliceContacts.add("bob", bobIdentity.publicIdentity);
-  aliceContacts.add(
-    "relay",
-    relayIdentity.publicIdentity,
-    { relay: true }
-  );
+  aliceContacts.add("relay", relayIdentity.publicIdentity);
   const relayContacts = createContactStore(join(relayDirectory, "contacts.json"));
   relayContacts.add("alice", aliceIdentity.publicIdentity);
   relayContacts.add("bob", bobIdentity.publicIdentity);
@@ -251,10 +247,7 @@ test("retries real TCP relay custody after recipient and relay restarts", async 
     assert.ok(relayAddress);
     aliceContacts.setEndpoint("relay", relayAddress);
     aliceNode = await start(aliceDirectory);
-    assert.equal(
-      aliceNode.router.listRoutes().find((route) => route.id === relayIdentity.publicIdentity.id)?.kind,
-      "relay"
-    );
+    assert.ok(aliceNode.router.listRoutes().some((route) => route.id === relayIdentity.publicIdentity.id));
 
     const plaintext = Buffer.from("held safely while Bob is offline");
     const outcome = await aliceNode.send("bob", plaintext);

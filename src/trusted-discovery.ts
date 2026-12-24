@@ -8,12 +8,14 @@ import {
   type PeerAdvertisement,
   type PeerDiscovery
 } from "./peer-discovery.js";
-import type { Identity } from "./index.js";
+import type { Identity, PublicIdentity } from "./index.js";
 import type { Router, RouterRoute } from "./routing.js";
 
 export interface TrustedRouteManagerOptions {
   readonly now?: () => number;
   readonly pruneIntervalMs?: number;
+  /** Consulted for advertisers that are not yet contacts; applies the node's peer policy. */
+  readonly admit?: (identity: PublicIdentity) => boolean;
 }
 
 export interface TrustedRouteManager {
@@ -24,10 +26,6 @@ export interface TrustedRouteManager {
 
 export interface TrustedPeerDiscovery extends PeerDiscovery {
   close(): Promise<void>;
-}
-
-function routeKind(contact: Contact): RouterRoute["kind"] {
-  return contact.relay === true ? "relay" : "direct";
 }
 
 function sameIdentity(
@@ -56,7 +54,6 @@ export function createTrustedRouteManager(
       readonly expiresAt: number;
       readonly identity: PeerAdvertisement["identity"];
       readonly endpoint: TransportEndpoint;
-      readonly kind: RouterRoute["kind"];
     }
   >();
   const previousRoutes = new Map<string, RouterRoute | undefined>();
@@ -83,16 +80,6 @@ export function createTrustedRouteManager(
         restore(id);
         continue;
       }
-
-      const kind = routeKind(contact);
-      if (kind !== advertisement.kind) {
-        router.addRoute({
-          id,
-          kind,
-          endpoint: advertisement.endpoint
-        });
-        activeAdvertisements.set(id, { ...advertisement, kind });
-      }
     }
   };
 
@@ -106,11 +93,19 @@ export function createTrustedRouteManager(
       if (typeof peerId !== "string") {
         return false;
       }
-      const contact = contacts.getById(peerId);
+      if (peerId === router.identityId) {
+        return false;
+      }
+      let contact = contacts.getById(peerId);
+      if (contact === undefined && options.admit !== undefined) {
+        validatePeerAdvertisement(advertisement, now());
+        if (options.admit(advertisement.identity)) {
+          contact = contacts.getById(peerId);
+        }
+      }
       if (
         contact === undefined ||
-        !sameIdentity(contact.publicIdentity, advertisement.identity) ||
-        peerId === router.identityId
+        !sameIdentity(contact.publicIdentity, advertisement.identity)
       ) {
         return false;
       }
@@ -125,14 +120,12 @@ export function createTrustedRouteManager(
       }
       router.addRoute({
         id: peerId,
-        kind: routeKind(contact),
         endpoint
       });
       activeAdvertisements.set(peerId, {
         expiresAt: advertisement.expiresAt,
         identity: advertisement.identity,
-        endpoint,
-        kind: routeKind(contact)
+        endpoint
       });
       return true;
     },
@@ -153,9 +146,10 @@ export async function listenForTrustedPeers(
   contacts: ContactStore,
   router: Router,
   onError: DiscoveryErrorHandler,
-  options: DiscoveryOptions = {}
+  options: DiscoveryOptions = {},
+  admit?: (identity: PublicIdentity) => boolean
 ): Promise<TrustedPeerDiscovery> {
-  const routes = createTrustedRouteManager(contacts, router);
+  const routes = createTrustedRouteManager(contacts, router, { admit });
   try {
     const discovery = await listenForPeers(
       identity,
@@ -165,7 +159,9 @@ export async function listenForTrustedPeers(
       onError,
       {
         ...options,
-        isPeerTrusted: (peerId) => contacts.getById(peerId) !== undefined
+        ...(admit === undefined
+          ? { isPeerTrusted: (peerId: string) => contacts.getById(peerId) !== undefined }
+          : {})
       }
     );
     return {

@@ -47,14 +47,19 @@ export interface MessageEnvelope {
   readonly nonce: string;
   readonly ciphertext: string;
   readonly signature: string;
+  /** Self-authenticating introduction; not covered by the signature. */
+  readonly senderIdentity?: PublicIdentity;
 }
 
 export {
   listenLocal,
+  sendLocalHello,
   sendLocalMessage,
   sendLocalRoutedPacket,
   type EnvelopeHandler,
+  type HelloPayload,
   type LocalAddress,
+  type PeerHint,
   type LocalMessageServer,
   type LocalServerOptions,
   type RoutedAcknowledgement,
@@ -354,7 +359,8 @@ export function sealMessage(
 
   return {
     ...signed,
-    signature: encode(sign(null, envelopePayload(signed), sender.signingPrivateKey))
+    signature: encode(sign(null, envelopePayload(signed), sender.signingPrivateKey)),
+    senderIdentity: sender.publicIdentity
   };
 }
 
@@ -375,7 +381,7 @@ export function openMessage(
     throw new Error("Message is addressed to a different identity");
   }
 
-  const { signature, ...unsigned } = envelope;
+  const { signature, senderIdentity: _introduction, ...unsigned } = envelope;
   if (
     !verify(
       null,
@@ -407,3 +413,10 @@ export function openMessage(
 
   return Buffer.concat([decipher.update(encrypted), decipher.final()]);
 }
+
+export {
+  createPeerManager,
+  type PeerManager,
+  type PeerOptions,
+  type PeerTrust
+} from "./peer-manager.js";

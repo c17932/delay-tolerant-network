@@ -25,8 +25,9 @@ import { writeFileAtomically } from "./atomic-write.js";
 const USAGE = `Usage:
   npm run cli -- init <state-directory>
   npm run cli -- identity export <state-directory> <public-identity.json>
-  npm run cli -- contact add <state-directory> <label> <public-identity.json> [--relay]
+  npm run cli -- contact add <state-directory> <label> <public-identity.json>
   npm run cli -- contact list <state-directory>
+  npm run cli -- contact keep <state-directory> <label-or-id> [new-label]
   npm run cli -- contact route <state-directory> <label> <host> <port>
   npm run cli -- contact endpoint <state-directory> <label> <endpoint.json>
   npm run cli -- contact unroute <state-directory> <label>
@@ -35,6 +36,7 @@ const USAGE = `Usage:
   npm run cli -- outbox list <state-directory>
   npm run cli -- outbox prune <state-directory>
   npm run cli -- run <state-directory>
+  npm run cli -- connect <state-directory> <host> <port>
   npm run cli -- send <state-directory> <contact-label> <message>
   npm run cli -- inbox list <state-directory>
   npm run cli -- inbox read <state-directory> <packet-id>
@@ -46,7 +48,46 @@ Set DTN_TRANSPORT to tcp (default), udp, or udp-tcp. DTN_ROUTE_WAIT_MS controls
 how long send waits for a trusted route. DTN_RELAY_SESSION_PORT enables an
 inbound relay session listener; DTN_RELAY_HOST, DTN_RELAY_PORT, and DTN_RELAY_ID
 configure an outbound relay session. Use "relay add" to save the outbound
-session address for future runs.`;
+session address for future runs.
+Point a node at any other node with DTN_BOOTSTRAP=host:port[,host:port...] or
+"connect". DTN_TRUST is open (default; admit any peer that proves an identity) or
+known (bookmarked peers only). DTN_REMEMBER=false stops remembering admitted
+peers; DTN_FORGET_AFTER_MS drops remembered peers unheard for that long.`;
+
+function parsePeerOptions(environment: NodeJS.ProcessEnv): NodeOptions["peers"] {
+  const trust = environment.DTN_TRUST;
+  if (trust !== undefined && trust !== "open" && trust !== "known") {
+    throw new Error("DTN_TRUST must be open or known");
+  }
+  const remember = environment.DTN_REMEMBER;
+  if (remember !== undefined && remember !== "true" && remember !== "false") {
+    throw new Error("DTN_REMEMBER must be true or false");
+  }
+  const forgetAfterMs = environment.DTN_FORGET_AFTER_MS === undefined
+    ? undefined
+    : Number(environment.DTN_FORGET_AFTER_MS);
+  if (forgetAfterMs !== undefined && (!Number.isFinite(forgetAfterMs) || forgetAfterMs <= 0)) {
+    throw new Error("DTN_FORGET_AFTER_MS must be a positive number");
+  }
+  const bootstrap = (environment.DTN_BOOTSTRAP ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => {
+      const separator = entry.lastIndexOf(":");
+      const port = Number(entry.slice(separator + 1));
+      if (separator < 1 || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("DTN_BOOTSTRAP entries must be host:port");
+      }
+      return { host: entry.slice(0, separator), port };
+    });
+  return {
+    ...(trust === undefined ? {} : { trust }),
+    ...(remember === undefined ? {} : { remember: remember === "true" }),
+    ...(forgetAfterMs === undefined ? {} : { forgetAfterMs }),
+    ...(bootstrap.length === 0 ? {} : { bootstrap })
+  };
+}
 
 type Print = (text: string) => void;
 
@@ -99,11 +140,10 @@ function loadRelaySessionConfiguration(
     .getById(value.relayIdentityId);
   if (
     contact === undefined ||
-    contact.relay !== true ||
     contact.endpoint === undefined ||
     localAddressFromEndpoint(contact.endpoint) === undefined
   ) {
-    throw new Error("Configured relay must be bookmarked as a relay with a route");
+    throw new Error("Configured relay must be bookmarked with a route");
   }
   return {
     host: value.host,
@@ -204,6 +244,7 @@ function getNodeOptions(
       host: environment.DTN_HOST ?? "127.0.0.1",
       port
     },
+    peers: parsePeerOptions(environment),
     ...(Object.keys(relaySessions).length === 0 ? {} : { relaySessions }),
     ...(advertiseHost === undefined
       ? {}
@@ -232,9 +273,7 @@ async function waitForRoute(
 ): Promise<void> {
   const deadline = Date.now() + waitMs;
   while (true) {
-    if (node.router.listRoutes().some((route) =>
-      route.id === recipientId || route.kind === "relay"
-    )) {
+    if (node.router.listRoutes().length > 0) {
       return;
     }
     const remaining = deadline - Date.now();
@@ -361,10 +400,9 @@ export async function runCli(
       if (action === "add") {
         if (
           values.length < 2 ||
-          values.length > 3 ||
+          values.length > 2 ||
           values[0] === undefined ||
-          values[1] === undefined ||
-          values.length === 3 && values[2] !== "--relay"
+          values[1] === undefined
         ) {
           throw new Error(USAGE);
         }
@@ -372,13 +410,10 @@ export async function runCli(
         if (label === undefined || identityFile === undefined) {
           throw new Error(USAGE);
         }
-        const contact = contacts.add(label, parsePublicIdentity(identityFile), {
-          relay: values[2] === "--relay"
-        });
+        const contact = contacts.add(label, parsePublicIdentity(identityFile));
         print(JSON.stringify({
           label: contact.label,
-          id: contact.publicIdentity.id,
-          relay: contact.relay === true
+          id: contact.publicIdentity.id
         }));
         return;
       }
@@ -386,10 +421,21 @@ export async function runCli(
         print(JSON.stringify(contacts.list().map((contact) => ({
           label: contact.label,
           id: contact.publicIdentity.id,
-          relay: contact.relay === true,
           ...(contact.endpoint === undefined ? {} : { endpoint: contact.endpoint }),
           ...(contact.metrics === undefined ? {} : { metrics: contact.metrics })
         })), null, 2));
+        return;
+      }
+      if (action === "keep") {
+        const [target, newLabel] = values;
+        if (target === undefined || values.length > 2) {
+          throw new Error(USAGE);
+        }
+        const kept = contacts.keep(target, newLabel);
+        if (kept === undefined) {
+          throw new Error(`Contact not found: ${target}`);
+        }
+        print(JSON.stringify({ label: kept.label, id: kept.publicIdentity.id }));
         return;
       }
       if (action === "route") {
@@ -486,11 +532,10 @@ export async function runCli(
         throw new Error(`Relay contact is not bookmarked: ${relayLabel}`);
       }
       if (
-        contact.relay !== true ||
-        contact.endpoint === undefined ||
+            contact.endpoint === undefined ||
         localAddressFromEndpoint(contact.endpoint) === undefined
       ) {
-        throw new Error("Relay contact must be marked as a relay and have an ordinary TCP route");
+        throw new Error("Relay contact must have an ordinary TCP route");
       }
       const configuration: StoredRelaySessionConfiguration = {
         version: 1,
@@ -535,7 +580,6 @@ export async function runCli(
       contacts: contacts.list().map((contact) => ({
         label: contact.label,
         id: contact.publicIdentity.id,
-        relay: contact.relay === true,
         ...(contact.endpoint === undefined ? {} : { endpoint: contact.endpoint }),
         ...(contact.metrics === undefined ? {} : { metrics: contact.metrics })
       })),
@@ -634,6 +678,33 @@ export async function runCli(
     return;
   }
 
+  if (command === "connect") {
+    const [stateDirectory, host, portText] = rest;
+    const port = Number(portText);
+    if (
+      rest.length !== 3 ||
+      stateDirectory === undefined ||
+      host === undefined ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      throw new Error(USAGE);
+    }
+    const node = await startNode(getNodeOptions(stateDirectory, { ...environment, DTN_PORT: "0" }, 0));
+    try {
+      const peer = await node.connect({ host, port });
+      print(JSON.stringify({
+        id: peer.id,
+        label: node.contacts.getById(peer.id)?.label,
+        peers: node.contacts.list().length
+      }));
+    } finally {
+      await node.stop();
+    }
+    return;
+  }
+
   if (command === "send") {
     if (rest.length < 3) {
       throw new Error(USAGE);
@@ -642,7 +713,7 @@ export async function runCli(
     if (stateDirectory === undefined || contactLabel === undefined) {
       throw new Error(USAGE);
     }
-    const recipient = createContactStore(join(stateDirectory, "contacts.json")).get(contactLabel);
+    const recipient = (() => { const store = createContactStore(join(stateDirectory, "contacts.json")); return store.get(contactLabel) ?? store.getById(contactLabel); })();
     if (recipient === undefined) {
       throw new Error(`Recipient contact is not bookmarked: ${contactLabel}`);
     }

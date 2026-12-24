@@ -494,7 +494,7 @@ export const udpTransport: DtnTransport = {
     const processRequest = async (request: UdpRequest): Promise<AckResult> => {
       validateRequest(request);
       const peerId = request.identity.id;
-      const authorized = options.isPeerAuthorized?.(peerId) ?? allowedPeerIds.has(peerId);
+      const authorized = options.isPeerAuthorized?.(peerId, request.identity) ?? allowedPeerIds.has(peerId);
       if (!authorized) {
         throw new Error("UDP peer identity is not authorized");
       }
