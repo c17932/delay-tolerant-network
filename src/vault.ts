@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { writeFileAtomically } from "./atomic-write.js";
+import { issueCreditNote, verifyCreditNote, type CreditNote } from "./credit.js";
 import type { ContactStore } from "./contact-store.js";
 import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
 import type { MessageInbox } from "./inbox.js";
@@ -21,8 +22,11 @@ import {
  * Long-term store-and-forward. Everything an identity owns (received messages
  * and its self-sealed ledger) is replicated, still encrypted, onto other
  * nodes so the identity can fetch it back with nothing but its keys, until it
- * deletes it. Storage is an economy: a node holds data for a peer in
- * proportion to what that peer holds for it, plus a small free allowance.
+ * deletes it. Storage is an economy of bit-moments (byte-seconds): holding a
+ * peer's data earns credit with it, having your data held spends it, and a
+ * small credit line lets newcomers start. Credit can be handed on with signed
+ * notes, so a dedicated, efficient storage node can harvest bit-moments and
+ * sell them to clients. Such a node is an ordinary node with big limits.
  */
 export interface VaultOptions {
   readonly identity: Identity;
@@ -35,10 +39,12 @@ export interface VaultOptions {
   readonly onError: (error: Error) => void;
   /** Copies kept out on the network for each blob. Default 3. */
   readonly replicas?: number;
-  /** Free bytes any peer may store with us. Default 8 MiB. */
-  readonly baseQuotaBytes?: number;
-  /** Extra bytes a peer may store per byte we store with them. Default 1. */
-  readonly reciprocity?: number;
+  /** Byte-seconds a peer may owe us before we stop accepting data. Default 8 MiB for a day. */
+  readonly creditLineByteSeconds?: number;
+  /** Every placement is charged at least this long. Default 3600. */
+  readonly minimumHoldSeconds?: number;
+  /** Most bytes we hold for any one peer. Default 64 MiB. */
+  readonly maxBytesPerPeer?: number;
   /** Most bytes we hold for others in total. Default 256 MiB. */
   readonly capacityBytes?: number;
   /** Most peers contacted per replication round. Default 6. */
@@ -52,6 +58,12 @@ export interface PeerAccount {
   readonly heldForThem: number;
   /** Bytes of ours they hold. */
   readonly heldByThem: number;
+  /**
+   * Bit-moment credit this peer holds with us, in byte-seconds: what they have
+   * stored for us minus what we have stored for them, plus notes. Negative
+   * means they owe us.
+   */
+  readonly balanceByteSeconds: number;
   /** Smoothed measured throughput to them, bytes per second. */
   readonly bytesPerSecond: number;
   /** Fraction of exchanges that succeeded, softened for new peers. */
@@ -70,6 +82,7 @@ export interface EconomyReport {
   /** Bytes we hold for others, against capacity. */
   readonly heldBytes: number;
   readonly capacityBytes: number;
+  readonly creditLineByteSeconds: number;
   readonly peers: readonly PeerAccount[];
 }
 
@@ -83,6 +96,10 @@ export interface Vault {
    * new since last time, or everything with `full`. Returns how many were new.
    */
   pull(address: LocalAddress, peerId: string, options?: { readonly full?: boolean }): Promise<number>;
+  /** Signs a note moving some of your credit at `at` to another identity. */
+  issueCredit(terms: { to: string; at: string; byteSeconds: number; ttlMs?: number }): CreditNote;
+  /** Redeems a note at the node it names; true when that node accepted it. */
+  redeem(note: CreditNote): Promise<boolean>;
   /** Stops keeping a deleted message out on the network. */
   release(envelope: MessageEnvelope): void;
   economy(): EconomyReport;
@@ -108,10 +125,15 @@ interface VaultState {
   placements: Record<string, { size: number; peers: string[] }>;
   pendingDrops: Record<string, string[]>;
   peers: Record<string, PeerStats>;
+  balances: Record<string, number>;
+  lastAccrual: number;
+  usedNotes: Record<string, number>;
+  evicted: Record<string, string[]>;
 }
 
 const BATCH_BYTES = 400 * 1024;
 const MAX_ROUNDS = 64;
+const DEFAULT_CREDIT_LINE = 8 * 1024 * 1024 * 86_400;
 const MAX_TOMBSTONES = 20_000;
 const EMA_WEIGHT = 0.3;
 
@@ -138,7 +160,10 @@ function isEnvelope(value: unknown): value is MessageEnvelope {
 }
 
 function loadState(filePath: string): VaultState {
-  const empty: VaultState = { seq: 0, held: {}, placements: {}, pendingDrops: {}, peers: {} };
+  const empty: VaultState = {
+    seq: 0, held: {}, placements: {}, pendingDrops: {}, peers: {},
+    balances: {}, lastAccrual: 0, usedNotes: {}, evicted: {}
+  };
   if (!existsSync(filePath)) {
     return empty;
   }
@@ -159,7 +184,11 @@ function loadState(filePath: string): VaultState {
     held: object(record.held),
     placements: object(record.placements),
     pendingDrops: object(record.pendingDrops),
-    peers: object(record.peers)
+    peers: object(record.peers),
+    balances: object(record.balances),
+    lastAccrual: typeof record.lastAccrual === "number" ? record.lastAccrual : 0,
+    usedNotes: object(record.usedNotes),
+    evicted: object(record.evicted)
   };
 }
 
@@ -167,15 +196,17 @@ export function createVault(options: VaultOptions): Vault {
   const { identity, inbox, contacts, onError } = options;
   const selfId = identity.publicIdentity.id;
   const replicas = options.replicas ?? 3;
-  const baseQuota = options.baseQuotaBytes ?? 8 * 1024 * 1024;
-  const reciprocity = options.reciprocity ?? 1;
+  const creditLine = options.creditLineByteSeconds ?? DEFAULT_CREDIT_LINE;
+  const minimumHold = options.minimumHoldSeconds ?? 3600;
+  const maxPerPeer = options.maxBytesPerPeer ?? 64 * 1024 * 1024;
   const capacity = options.capacityBytes ?? 256 * 1024 * 1024;
   const peersPerRound = options.peersPerRound ?? 6;
   const now = options.now ?? Date.now;
   if (
     !Number.isInteger(replicas) || replicas < 0 ||
-    !Number.isFinite(baseQuota) || baseQuota < 0 ||
-    !Number.isFinite(reciprocity) || reciprocity < 0 ||
+    !Number.isFinite(creditLine) || creditLine < 0 ||
+    !Number.isFinite(minimumHold) || minimumHold < 0 ||
+    !Number.isFinite(maxPerPeer) || maxPerPeer < 0 ||
     !Number.isFinite(capacity) || capacity < 0 ||
     !Number.isInteger(peersPerRound) || peersPerRound < 1
   ) {
@@ -209,6 +240,45 @@ export function createVault(options: VaultOptions): Vault {
     }
     return total;
   };
+  const balanceOf = (peerId: string): number => state.balances[peerId] ?? 0;
+
+  // Bit-moments accrue continuously; settle them before anything changes what is held.
+  const accrue = (): void => {
+    const time = now();
+    if (state.lastAccrual === 0) {
+      state.lastAccrual = time;
+      return;
+    }
+    const seconds = Math.max(0, time - state.lastAccrual) / 1000;
+    state.lastAccrual = time;
+    if (seconds === 0) {
+      return;
+    }
+    const ids = new Set<string>([
+      ...Object.values(state.held).filter((blob) => blob.envelope !== undefined).map((blob) => blob.owner),
+      ...Object.values(state.placements).flatMap((placement) => placement.peers)
+    ]);
+    for (const id of ids) {
+      state.balances[id] = balanceOf(id) + (heldBy(id) - heldFor(id)) * seconds;
+    }
+  };
+
+  // A peer far past its credit line has its data dropped, oldest first, and is told.
+  const enforce = (): boolean => {
+    let changed = false;
+    for (const [id, blob] of Object.entries(state.held).sort((a, b) => a[1].seq - b[1].seq)) {
+      if (blob.envelope !== undefined && balanceOf(blob.owner) < -2 * creditLine) {
+        delete state.held[id];
+        const evicted = state.evicted[blob.owner] ??= [];
+        if (evicted.length < 1000) {
+          evicted.push(id);
+        }
+        changed = true;
+      }
+    }
+    return changed;
+  };
+
   const heldBy = (peerId: string): number => {
     let total = 0;
     for (const placement of Object.values(state.placements)) {
@@ -242,9 +312,45 @@ export function createVault(options: VaultOptions): Vault {
     }
   };
 
+  const redeemNotes = (peer: PublicIdentity, notes: readonly CreditNote[]): string[] => {
+    const redeemed: string[] = [];
+    const time = now();
+    for (const [nonce, expiresAt] of Object.entries(state.usedNotes)) {
+      if (expiresAt <= time) {
+        delete state.usedNotes[nonce];
+      }
+    }
+    for (const note of notes) {
+      try {
+        verifyCreditNote(note, time);
+        if (
+          note.to !== peer.id || note.at !== selfId || note.from.id === selfId ||
+          note.nonce in state.usedNotes || balanceOf(note.from.id) < note.amount
+        ) {
+          continue;
+        }
+        state.usedNotes[note.nonce] = note.expiresAt;
+        state.balances[note.from.id] = balanceOf(note.from.id) - note.amount;
+        state.balances[note.to] = balanceOf(note.to) + note.amount;
+        redeemed.push(note.nonce);
+      } catch {
+        continue;
+      }
+    }
+    return redeemed;
+  };
+
   const hold: Vault["hold"] = (peer, request) => {
-    let changed = false;
-    const reply: { envelopes?: MessageEnvelope[]; until?: number; more?: boolean; stored?: string[] } = {};
+    accrue();
+    enforce();
+    let changed = true;
+    const reply: {
+      envelopes?: MessageEnvelope[]; until?: number; more?: boolean;
+      stored?: string[]; drop?: string[]; redeemed?: string[];
+    } = {};
+    if (request.notes !== undefined) {
+      reply.redeemed = redeemNotes(peer, request.notes);
+    }
 
     // Serve before storing so a peer is never sent back what it just handed us.
     if (request.since !== undefined) {
@@ -289,7 +395,8 @@ export function createVault(options: VaultOptions): Vault {
       const stored: string[] = [];
       let owned = heldFor(peer.id);
       let total = heldTotal();
-      const allowance = baseQuota + heldBy(peer.id) * reciprocity;
+      const balance = balanceOf(peer.id);
+      let committed = 0;
       for (const envelope of request.put.slice(0, MAX_SYNC_ENVELOPES)) {
         if (!isEnvelope(envelope) || envelope.recipientId !== peer.id) {
           continue;
@@ -303,9 +410,15 @@ export function createVault(options: VaultOptions): Vault {
           continue;
         }
         const size = sizeOf(envelope);
-        if (size > BATCH_BYTES || owned + size > allowance || total + size > capacity) {
+        // A placement must be affordable for at least the minimum hold.
+        const charge = size * minimumHold;
+        if (
+          size > BATCH_BYTES || owned + size > maxPerPeer || total + size > capacity ||
+          balance - committed - charge < -creditLine
+        ) {
           continue;
         }
+        committed += charge;
         state.held[id] = { owner: peer.id, envelope, size, seq: ++state.seq };
         owned += size;
         total += size;
@@ -318,6 +431,11 @@ export function createVault(options: VaultOptions): Vault {
       }
     }
 
+    const evicted = state.evicted[peer.id];
+    if (evicted !== undefined && evicted.length > 0) {
+      reply.drop = evicted.slice(0, MAX_SYNC_DROPS);
+      state.evicted[peer.id] = evicted.slice(MAX_SYNC_DROPS);
+    }
     if (changed) {
       prune();
       persist();
@@ -376,7 +494,14 @@ export function createVault(options: VaultOptions): Vault {
       if (reply === undefined) {
         break;
       }
+      accrue();
       let bytes = 0;
+      for (const id of reply.drop ?? []) {
+        const placement = state.placements[id];
+        if (placement !== undefined) {
+          placement.peers = placement.peers.filter((holder) => holder !== peerId);
+        }
+      }
       for (const envelope of reply.envelopes ?? []) {
         bytes += sizeOf(envelope);
         try {
@@ -467,6 +592,13 @@ export function createVault(options: VaultOptions): Vault {
           ...(drops.length === 0 ? {} : { drop: drops })
         });
         record(peerId, bytes, startedAt, true);
+        accrue();
+        for (const id of reply?.drop ?? []) {
+          const lost = state.placements[id];
+          if (lost !== undefined) {
+            lost.peers = lost.peers.filter((holder) => holder !== peerId);
+          }
+        }
         for (const id of reply?.stored ?? []) {
           const blob = batch.find((item) => item.id === id);
           if (blob === undefined) {
@@ -499,7 +631,27 @@ export function createVault(options: VaultOptions): Vault {
       return replicating;
     },
     pull: (address, peerId, pullOptions = {}) => pull(address, peerId, pullOptions.full === true),
+    issueCredit(terms) {
+      return issueCreditNote(identity, {
+        to: terms.to,
+        at: terms.at,
+        amount: terms.byteSeconds,
+        expiresAt: now() + (terms.ttlMs ?? 7 * 86_400_000)
+      });
+    },
+    async redeem(note) {
+      const contact = contacts.getById(note.at);
+      const address = contact?.endpoint === undefined
+        ? undefined
+        : localAddressFromEndpoint(contact.endpoint);
+      if (address === undefined) {
+        throw new Error("The node that must redeem this note is not a known, reachable peer");
+      }
+      const reply = await exchange(address, note.at, { notes: [note] });
+      return reply?.redeemed?.includes(note.nonce) === true;
+    },
     release(envelope) {
+      accrue();
       const id = blobId(envelope);
       const placement = state.placements[id];
       if (placement === undefined) {
@@ -515,9 +667,12 @@ export function createVault(options: VaultOptions): Vault {
       persist();
     },
     economy() {
+      accrue();
+      persist();
       const blobs = ownBlobs();
       const peerIds = new Set<string>([
         ...Object.keys(state.peers),
+        ...Object.keys(state.balances),
         ...Object.values(state.held).map((blob) => blob.owner),
         ...Object.values(state.placements).flatMap((placement) => placement.peers)
       ]);
@@ -525,6 +680,7 @@ export function createVault(options: VaultOptions): Vault {
         peerId,
         heldForThem: heldFor(peerId),
         heldByThem: heldBy(peerId),
+        balanceByteSeconds: Math.round(balanceOf(peerId)),
         bytesPerSecond: Math.round(state.peers[peerId]?.bytesPerSecond ?? 0),
         reliability: reliability(peerId),
         score: score(peerId, contacts.getById(peerId)?.metrics)
@@ -542,6 +698,7 @@ export function createVault(options: VaultOptions): Vault {
         storedOutBytes: storedOut,
         heldBytes: heldTotal(),
         capacityBytes: capacity,
+        creditLineByteSeconds: creditLine,
         peers
       };
     }

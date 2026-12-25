@@ -347,11 +347,31 @@ carbon. Holders cannot read what they keep. Any node pointed at a holder with
 only the keys gets everything back (`node.connect(address)` pulls it), until
 the identity deletes it, which tells every holder to drop its copy.
 
-Storage is an economy. A node holds data for a peer up to `baseQuotaBytes`
-(8 MiB) plus `reciprocity` (1) times what that peer holds for it, within
-`capacityBytes` (256 MiB) overall. Tune with the `vault` node option or turn it
-off with `vault: false`. `node.economy()` (CLI: `economy <state>`) reports per
-peer what is held for them, what they hold of yours, bit rate and score.
+Storage is an economy of **bit-moments** (byte-seconds). Each node keeps a book
+per peer: holding a peer's data earns credit with them, having yours held
+spends it, so `balance = (bytes they hold of ours − bytes we hold of theirs) ×
+time`. A new peer may owe up to `creditLineByteSeconds` (default 8 MiB for a
+day); each placement must be affordable for `minimumHoldSeconds` (3600) and
+stays within `maxBytesPerPeer` (64 MiB) and `capacityBytes` (256 MiB) overall.
+A peer past twice its credit line has its data evicted, oldest first. The
+holder reports this on the next exchange and the owner re-places the copy
+elsewhere. Your inbox and the other replicas are untouched. Tune with the
+`vault` node option or turn it off with `vault: false`. `node.economy()` (CLI:
+`economy <state>`) reports each peer's balance, what is held each way, bit rate
+and placement score. Books are bilateral and need no global authority.
+
+### Dedicated storage nodes
+
+There is no special node type. A node run on an efficient machine with
+big limits and a low-carbon profile simply earns bit-moments from everyone it
+stores for (placement already favours peers with low `carbonGramsPerMb`, high
+bit rate and reliability, so such nodes get chosen). It can sell what it
+harvests: `node.issueCredit({ to, at, byteSeconds })` signs a note moving some
+of its credit at node `at` to a client, and the client calls
+`node.redeemCredit(note)` to have `at` apply it (once; expired, forged or
+overspent notes are refused). The client can then place data at `at` without
+earning it, while the heavy storage runs where it is cheapest in carbon. How
+the client pays the dedicated node is outside the protocol.
 
 ## Services
 

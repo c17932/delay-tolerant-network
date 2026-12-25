@@ -8,6 +8,7 @@ import {
 } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import type { Identity, MessageEnvelope, PublicIdentity } from "./index.js";
+import type { CreditNote } from "./credit.js";
 import type { DeliveryReceipt } from "./message-queue.js";
 import type { RoutedPacket } from "./routing.js";
 import { isTransportEndpoint, type LocalAddress, type TransportEndpoint } from "./transport-types.js";
@@ -62,10 +63,15 @@ export interface SyncPayload {
   readonly drop?: readonly string[];
   /** Vault replies: blob IDs the responder now holds for the requester. */
   readonly stored?: readonly string[];
+  /** Vault requests: credit notes to redeem at the responder. */
+  readonly notes?: readonly CreditNote[];
+  /** Vault replies: nonces of the notes that were redeemed. */
+  readonly redeemed?: readonly string[];
 }
 
 export const MAX_HELLO_PEERS = 32;
 export const MAX_SYNC_DROPS = 64;
+export const MAX_SYNC_NOTES = 8;
 export const MAX_SYNC_ENVELOPES = 16;
 
 export type LocalServerOptions = TransportListenOptions;
@@ -260,6 +266,11 @@ function parseSync(value: unknown): SyncPayload | undefined {
   const put = objects(record.put);
   const drop = strings(record.drop);
   const stored = strings(record.stored);
+  const notes = Array.isArray(record.notes)
+    ? (record.notes.slice(0, MAX_SYNC_NOTES) as unknown[])
+      .filter((entry): entry is CreditNote => typeof entry === "object" && entry !== null)
+    : undefined;
+  const redeemed = strings(record.redeemed);
   return {
     ...(isCursor(record.since) ? { since: record.since } : {}),
     ...(envelopes === undefined ? {} : { envelopes }),
@@ -267,7 +278,9 @@ function parseSync(value: unknown): SyncPayload | undefined {
     ...(typeof record.more === "boolean" ? { more: record.more } : {}),
     ...(put === undefined ? {} : { put }),
     ...(drop === undefined ? {} : { drop }),
-    ...(stored === undefined ? {} : { stored })
+    ...(stored === undefined ? {} : { stored }),
+    ...(notes === undefined ? {} : { notes }),
+    ...(redeemed === undefined ? {} : { redeemed })
   };
 }
 

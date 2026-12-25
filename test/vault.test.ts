@@ -126,12 +126,12 @@ test("data is kept on other nodes, fetched back with only the keys, and deleted 
   }
 });
 
-test("a peer only stores for others within its quota", async () => {
+test("a peer only stores for others within its credit line", async () => {
   const directories: string[] = [];
   const nodes: DtnNode[] = [];
   try {
     const owner = createIdentity();
-    const stingy = await device(directories, createIdentity(), { baseQuotaBytes: 0 })();
+    const stingy = await device(directories, createIdentity(), { creditLineByteSeconds: 0 })();
     const home = await device(directories, owner, { replicas: 2 })();
     const friend = await device(directories, createIdentity())();
     nodes.push(stingy, home, friend);
@@ -142,6 +142,73 @@ test("a peer only stores for others within its quota", async () => {
     // The free-riding peer is refused, so only one of two wanted copies exists.
     assert.equal(home.economy().fullyReplicated, 0);
     assert.equal(stingy.economy().heldBytes, 0);
+  } finally {
+    await cleanup(nodes, directories);
+  }
+});
+
+test("bit-moments are earned by storing, and credit notes hand them to someone else", async () => {
+  const directories: string[] = [];
+  const nodes: DtnNode[] = [];
+  try {
+    const owner = createIdentity();
+    const home = await device(directories, owner, { replicas: 1 })();
+    const dedicated = await device(directories, createIdentity())();
+    const client = await device(directories, createIdentity())();
+    const friend = await device(directories, createIdentity())();
+    nodes.push(home, dedicated, client, friend);
+    await home.connect(addressOf(dedicated));
+    await friend.connect(addressOf(home));
+    await friend.send(owner.publicIdentity.id, Buffer.from("store this"));
+    await home.replicate();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const dedicatedId = dedicated.identity.publicIdentity.id;
+    const creditOf = (node: DtnNode, id: string): number =>
+      node.economy().peers.find((peer) => peer.peerId === id)?.balanceByteSeconds ?? 0;
+    // The dedicated node stored for home, so home owes it bit-moments.
+    assert.ok(creditOf(home, dedicatedId) > 1);
+
+    const note = dedicated.issueCredit({
+      to: client.identity.publicIdentity.id,
+      at: home.identity.publicIdentity.id,
+      byteSeconds: 1
+    });
+    await client.connect(addressOf(home));
+    assert.equal(await client.redeemCredit(note), true);
+    assert.equal(creditOf(home, client.identity.publicIdentity.id), 1);
+    assert.equal(await client.redeemCredit(note), false);
+
+    const forged = { ...note, amount: 1e12 };
+    assert.equal(await client.redeemCredit(forged), false);
+  } finally {
+    await cleanup(nodes, directories);
+  }
+});
+
+test("a holder evicts a peer that runs far past its credit line, and the owner finds out", async () => {
+  const directories: string[] = [];
+  const nodes: DtnNode[] = [];
+  try {
+    const owner = createIdentity();
+    const home = await device(directories, owner, { replicas: 1 })();
+    const holder = await device(
+      directories,
+      createIdentity(),
+      { creditLineByteSeconds: 1, minimumHoldSeconds: 0 }
+    )();
+    const friend = await device(directories, createIdentity(), { creditLineByteSeconds: 0 })();
+    nodes.push(home, holder, friend);
+    await home.connect(addressOf(holder));
+    await friend.connect(addressOf(home));
+    await friend.send(owner.publicIdentity.id, Buffer.from("will be evicted"));
+    await home.replicate();
+    assert.equal(home.economy().fullyReplicated, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await home.connect(addressOf(holder));
+    assert.equal(holder.economy().heldBytes, 0);
+    assert.equal(home.economy().fullyReplicated, 0);
   } finally {
     await cleanup(nodes, directories);
   }

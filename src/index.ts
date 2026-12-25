@@ -115,6 +115,13 @@ export {
 } from "./ledger.js";
 
 export {
+  issueCreditNote,
+  verifyCreditNote,
+  type CreditNote,
+  type CreditNoteTerms
+} from "./credit.js";
+
+export {
   blobId,
   createVault,
   type EconomyReport,

@@ -8,6 +8,7 @@ import { createInbox } from "./inbox.js";
 import { createPeerManager, type PeerManager, type PeerOptions } from "./peer-manager.js";
 import { createMessageQueue } from "./message-queue.js";
 import { createSiblingSync, type SiblingSync } from "./siblings.js";
+import type { CreditNote } from "./credit.js";
 import { createLedger, type Ledger, type TrafficEntry } from "./ledger.js";
 import { blobId, createVault, type EconomyReport, type Vault, type VaultOptions } from "./vault.js";
 import {
@@ -78,7 +79,7 @@ export interface NodeOptions {
 
 export type NodeVaultOptions = Pick<
   VaultOptions,
-  "replicas" | "baseQuotaBytes" | "reciprocity" | "capacityBytes" | "peersPerRound"
+  "replicas" | "creditLineByteSeconds" | "minimumHoldSeconds" | "maxBytesPerPeer" | "capacityBytes" | "peersPerRound"
 >;
 
 export interface ReceivedMessage {
@@ -140,6 +141,14 @@ export interface DtnNode {
   replicate(): Promise<void>;
   /** Storage accounts: what is held for whom, measured bit rates and placement scores. */
   economy(): EconomyReport;
+  /**
+   * Signs a note handing some of the bit-moment credit you hold at node `at` to
+   * `to`, for them to redeem there. This is how a dedicated storage node sells
+   * the credit it harvests.
+   */
+  issueCredit(terms: { to: string; at: string; byteSeconds: number; ttlMs?: number }): CreditNote;
+  /** Redeems a note received from someone else; true when its node accepted it. */
+  redeemCredit(note: CreditNote): Promise<boolean>;
   stop(): Promise<void>;
 }
 
@@ -594,6 +603,18 @@ async function startLockedNode(
     history: () => ledger.history(),
     delete: deleteMessage,
     replicate: () => vault?.replicate() ?? Promise.resolve(),
+    issueCredit(terms) {
+      if (vault === undefined) {
+        throw new Error("The vault is disabled on this node");
+      }
+      return vault.issueCredit(terms);
+    },
+    async redeemCredit(note) {
+      if (vault === undefined) {
+        throw new Error("The vault is disabled on this node");
+      }
+      return vault.redeem(note);
+    },
     economy: () => vault?.economy() ?? {
       replicasWanted: 0,
       blobs: 0,
@@ -601,6 +622,7 @@ async function startLockedNode(
       storedOutBytes: 0,
       heldBytes: 0,
       capacityBytes: 0,
+      creditLineByteSeconds: 0,
       peers: []
     },
     forward(service, target, forwardOptions = {}) {
