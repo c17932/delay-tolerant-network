@@ -48,6 +48,13 @@ export interface ContactStore {
   get(label: string): Contact | undefined;
   getById(id: string): Contact | undefined;
   list(): readonly Contact[];
+  /** Called after a bookmark is added, kept or removed; not for learned peers or metrics. */
+  onBookmarkChange(listener: (change: BookmarkChange) => void): () => void;
+}
+
+export interface BookmarkChange {
+  readonly kind: "kept" | "removed";
+  readonly contact: Contact;
 }
 
 function normalizeLabel(label: string): string {
@@ -180,8 +187,20 @@ export function createContactStore(filePath: string): ContactStore {
     contacts = [...nextContacts];
   };
 
+  const listeners = new Set<(change: BookmarkChange) => void>();
+  const emit = (change: BookmarkChange): void => {
+    for (const listener of listeners) {
+      listener(change);
+    }
+  };
   return {
     filePath,
+    onBookmarkChange(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     add(label, publicIdentity, options = {}) {
       const normalizedLabel = normalizeLabel(label);
       validatePublicIdentity(publicIdentity);
@@ -208,6 +227,7 @@ export function createContactStore(filePath: string): ContactStore {
         ...(metrics === undefined ? {} : { metrics })
       };
       persist([...contacts, contact]);
+      emit({ kind: "kept", contact });
       return contact;
     },
     learn(publicIdentity, options = {}) {
@@ -271,6 +291,7 @@ export function createContactStore(filePath: string): ContactStore {
       const { learned: _learned, ...rest } = existing;
       const kept: Contact = { ...rest, label };
       persist(contacts.map((contact) => contact === existing ? kept : contact));
+      emit({ kind: "kept", contact: kept });
       return kept;
     },
     forgetLearned(lastSeenBefore) {
@@ -337,11 +358,15 @@ export function createContactStore(filePath: string): ContactStore {
     },
     remove(label) {
       const key = labelKey(label);
-      const next = contacts.filter((contact) => labelKey(contact.label) !== key);
-      if (next.length === contacts.length) {
+      const removed = contacts.find((contact) => labelKey(contact.label) === key);
+      const next = contacts.filter((contact) => contact !== removed);
+      if (removed === undefined) {
         return false;
       }
       persist(next);
+      if (removed.learned !== true) {
+        emit({ kind: "removed", contact: removed });
+      }
       return true;
     },
     get(label) {

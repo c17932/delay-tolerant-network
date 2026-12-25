@@ -58,6 +58,7 @@ export {
   sendLocalRoutedPacket,
   type EnvelopeHandler,
   type HelloPayload,
+  type SyncPayload,
   type LocalAddress,
   type PeerHint,
   type LocalMessageServer,
@@ -89,8 +90,44 @@ export {
   type DtnNode,
   type MessageListener,
   type NodeOptions,
-  type ReceivedMessage
+  type ReceivedMessage,
+  type SendOptions,
+  type NodeVaultOptions,
+  type SubscribeOptions
 } from "./node.js";
+
+export {
+  decodeServiceMessage,
+  encodeServiceMessage,
+  forwardToPort,
+  isSystemService,
+  validateServiceName,
+  type ServiceMessage,
+  type ServiceTarget
+} from "./services.js";
+
+export {
+  createLedger,
+  type Ledger,
+  type LedgerEntry,
+  type LedgerOptions,
+  type TrafficEntry
+} from "./ledger.js";
+
+export {
+  blobId,
+  createVault,
+  type EconomyReport,
+  type PeerAccount,
+  type Vault,
+  type VaultOptions
+} from "./vault.js";
+
+export {
+  createSiblingSync,
+  type SiblingSync,
+  type SiblingSyncOptions
+} from "./siblings.js";
 
 export {
   tcpTransport,
@@ -303,6 +340,69 @@ export function loadIdentity(filePath: string, passphrase: string): Identity {
   });
   const identity: Identity = {
     publicIdentity: stored.publicIdentity,
+    signingPrivateKey,
+    encryptionPrivateKey
+  };
+  assertIdentity(identity);
+  return identity;
+}
+
+/** The two private keys that fully define an identity, as unencrypted base64url PKCS#8. */
+export interface IdentityKeys {
+  readonly signingPrivateKey: string;
+  readonly encryptionPrivateKey: string;
+}
+
+export function exportIdentityKeys(identity: Identity): IdentityKeys {
+  assertIdentity(identity);
+  return {
+    signingPrivateKey: encode(
+      identity.signingPrivateKey.export({ format: "der", type: "pkcs8" })
+    ),
+    encryptionPrivateKey: encode(
+      identity.encryptionPrivateKey.export({ format: "der", type: "pkcs8" })
+    )
+  };
+}
+
+/** Rebuilds the same identity on any device from its Ed25519 and X25519 private keys. */
+export function restoreIdentity(keys: IdentityKeys): Identity {
+  if (
+    typeof keys !== "object" ||
+    keys === null ||
+    typeof keys.signingPrivateKey !== "string" ||
+    typeof keys.encryptionPrivateKey !== "string"
+  ) {
+    throw new Error("Identity keys have an invalid format");
+  }
+  const signingPrivateKey = createPrivateKey({
+    key: decode(keys.signingPrivateKey),
+    format: "der",
+    type: "pkcs8"
+  });
+  const encryptionPrivateKey = createPrivateKey({
+    key: decode(keys.encryptionPrivateKey),
+    format: "der",
+    type: "pkcs8"
+  });
+  if (
+    signingPrivateKey.asymmetricKeyType !== "ed25519" ||
+    encryptionPrivateKey.asymmetricKeyType !== "x25519"
+  ) {
+    throw new Error("Identity keys must be an Ed25519 signing key and an X25519 encryption key");
+  }
+  const signingKey = encode(
+    createPublicKey(signingPrivateKey).export({ format: KEY_FORMAT, type: KEY_TYPE })
+  );
+  const encryptionKey = encode(
+    createPublicKey(encryptionPrivateKey).export({ format: KEY_FORMAT, type: KEY_TYPE })
+  );
+  const id = identityId(signingKey);
+  const encryptionKeyProof = encode(
+    sign(null, identityBindingPayload(id, encryptionKey), signingPrivateKey)
+  );
+  const identity: Identity = {
+    publicIdentity: { id, signingKey, encryptionKey, encryptionKeyProof },
     signingPrivateKey,
     encryptionPrivateKey
   };

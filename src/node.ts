@@ -7,6 +7,17 @@ import { createContactStore } from "./contact-store.js";
 import { createInbox } from "./inbox.js";
 import { createPeerManager, type PeerManager, type PeerOptions } from "./peer-manager.js";
 import { createMessageQueue } from "./message-queue.js";
+import { createSiblingSync, type SiblingSync } from "./siblings.js";
+import { createLedger, type Ledger, type TrafficEntry } from "./ledger.js";
+import { blobId, createVault, type EconomyReport, type Vault, type VaultOptions } from "./vault.js";
+import {
+  decodeServiceMessage,
+  encodeServiceMessage,
+  forwardToPort,
+  isSystemService,
+  validateServiceName,
+  type ServiceTarget
+} from "./services.js";
 import {
   listenForTrustedPeers,
   type TrustedPeerDiscovery
@@ -45,6 +56,8 @@ export interface NodeOptions {
   };
   readonly advertiseHost?: string;
   readonly peers?: PeerOptions;
+  /** Long-term replication of this identity's data onto other nodes; false turns it off. */
+  readonly vault?: NodeVaultOptions | false;
   readonly discovery?: DiscoveryOptions | false;
   readonly relaySessions?: {
     readonly server?: {
@@ -63,11 +76,31 @@ export interface NodeOptions {
   readonly transport?: DtnTransport;
 }
 
+export type NodeVaultOptions = Pick<
+  VaultOptions,
+  "replicas" | "baseQuotaBytes" | "reciprocity" | "capacityBytes" | "peersPerRound"
+>;
+
 export interface ReceivedMessage {
   readonly packetId: string;
   readonly senderId: string;
   readonly receivedAt: number;
+  /** The service the sender addressed, if any. */
+  readonly service?: string;
+  /** The message body, without service framing. */
   readonly plaintext: Uint8Array;
+}
+
+export interface SendOptions {
+  /** Address the message to an application service on the recipient. */
+  readonly service?: string;
+}
+
+export interface SubscribeOptions {
+  /** Also deliver messages already in the inbox. */
+  readonly replay?: boolean;
+  /** Only deliver messages addressed to this service. */
+  readonly service?: string;
 }
 
 export type MessageListener = (message: ReceivedMessage) => void | Promise<void>;
@@ -84,11 +117,29 @@ export interface DtnNode {
   readonly discovery?: TrustedPeerDiscovery;
   readonly relaySessionAddress?: LocalAddress;
   readonly relaySessionConnected: boolean;
-  send(contactLabel: string, plaintext: Uint8Array): Promise<RouteOutcome>;
-  onMessage(
-    listener: MessageListener,
-    options?: { readonly replay?: boolean }
-  ): () => void;
+  send(
+    contactLabel: string,
+    plaintext: Uint8Array,
+    options?: SendOptions
+  ): Promise<RouteOutcome>;
+  onMessage(listener: MessageListener, options?: SubscribeOptions): () => void;
+  /**
+   * Hands every message addressed to a service to a local TCP port.
+   * Returns a function that stops forwarding.
+   */
+  forward(service: string, target: ServiceTarget, options?: { readonly replay?: boolean }): () => void;
+  /** Other devices running this identity. */
+  readonly siblings: SiblingSync;
+  /** Pulls messages this identity received on its other devices; returns how many were new. */
+  sync(): Promise<number>;
+  /** Every message sent and received by this identity, oldest first. */
+  history(): readonly TrafficEntry[];
+  /** Deletes a message everywhere: this device, sibling devices and replicas. */
+  delete(packetId: string): boolean;
+  /** Places missing copies of this identity's data on other nodes and delivers deletions. */
+  replicate(): Promise<void>;
+  /** Storage accounts: what is held for whom, measured bit rates and placement scores. */
+  economy(): EconomyReport;
   stop(): Promise<void>;
 }
 
@@ -145,13 +196,20 @@ async function startLockedNode(
   let relaySessionServer: RelaySessionServer | undefined;
   let relaySessionClient: RelaySessionClient | undefined;
   const sessionOnlyRoutes = new Set<string>();
-  const messageListeners = new Set<{ readonly listener: MessageListener }>();
+  interface Subscription {
+    readonly listener: MessageListener;
+    readonly service?: string;
+  }
+  const messageListeners = new Set<Subscription>();
   const notifyListener = async (
-    subscription: { readonly listener: MessageListener },
+    subscription: Subscription,
     message: ReceivedMessage
   ): Promise<void> => {
     await Promise.resolve();
     if (!messageListeners.has(subscription)) {
+      return;
+    }
+    if (subscription.service !== undefined && subscription.service !== message.service) {
       return;
     }
     try {
@@ -168,22 +226,104 @@ async function startLockedNode(
     if (plaintext === undefined) {
       throw new Error(`Accepted inbox message disappeared: ${record.packetId}`);
     }
-    const message: ReceivedMessage = {
-      packetId: record.packetId,
-      senderId: record.senderIdentity.id,
-      receivedAt: record.receivedAt,
+    if (ledger.apply(record.senderIdentity.id, plaintext)) {
+      return;
+    }
+    const message = receivedMessage(
+      record.packetId,
+      record.senderIdentity.id,
+      record.receivedAt,
       plaintext
-    };
+    );
     for (const subscription of messageListeners) {
       void notifyListener(subscription, message);
     }
   };
-  const acceptMessage = (packetId: string, envelope: MessageEnvelope): void => {
-    const isNewMessage = !inbox.has(packetId);
-    const record = inbox.accept(packetId, envelope);
+  const receivedMessage = (
+    packetId: string,
+    senderId: string,
+    receivedAt: number,
+    plaintext: Uint8Array
+  ): ReceivedMessage => {
+    const { service, body } = decodeServiceMessage(plaintext);
+    return {
+      packetId,
+      senderId,
+      receivedAt,
+      ...(service === undefined ? {} : { service }),
+      plaintext: body
+    };
+  };
+  const subscribe = (
+    listener: MessageListener,
+    listenerOptions: SubscribeOptions
+  ): (() => void) => {
+    const replay = listenerOptions.replay === true ? inbox.list() : [];
+    const subscription: Subscription = {
+      listener,
+      ...(listenerOptions.service === undefined ? {} : { service: listenerOptions.service })
+    };
+    messageListeners.add(subscription);
+    if (replay.length > 0) {
+      void (async () => {
+        for (const summary of replay) {
+          if (!messageListeners.has(subscription)) {
+            return;
+          }
+          const plaintext = inbox.read(summary.packetId);
+          if (plaintext !== undefined && !isSystemService(decodeServiceMessage(plaintext).service)) {
+            await notifyListener(
+              subscription,
+              receivedMessage(summary.packetId, summary.senderId, summary.receivedAt, plaintext)
+            );
+          }
+        }
+      })();
+    }
+    return () => {
+      messageListeners.delete(subscription);
+    };
+  };
+  const acceptMessage = (
+    packetId: string,
+    envelope: MessageEnvelope,
+    acceptOptions?: { readonly trustIntroduction?: boolean }
+  ): boolean => {
+    const isNewMessage = !inbox.has(packetId) && inbox.find(envelope) === undefined;
+    const record = inbox.accept(packetId, envelope, acceptOptions);
     if (isNewMessage) {
       publishMessage(record);
     }
+    return isNewMessage;
+  };
+  const ledger: Ledger = createLedger({
+    identity,
+    filePath: join(options.stateDirectory, "ledger.json"),
+    contacts,
+    inbox,
+    append: (envelope) => {
+      const digest = blobId(envelope);
+      acceptMessage(`log-${digest}`, envelope, { trustIntroduction: true });
+    },
+    onContactApplied: (contact) => {
+      if (
+        contact.endpoint !== undefined &&
+        !router.listRoutes().some((route) => route.id === contact.publicIdentity.id)
+      ) {
+        router.addRoute({
+          id: contact.publicIdentity.id,
+          endpoint: contact.endpoint,
+          metrics: contact.metrics
+        });
+      }
+    },
+    onError
+  });
+  const acceptSynced = (envelope: MessageEnvelope): boolean => {
+    if (inbox.isRemoved(envelope)) {
+      return false;
+    }
+    return acceptMessage(`sync-${blobId(envelope)}`, envelope, { trustIntroduction: true });
   };
   const router = createRouter(
     identity,
@@ -191,7 +331,9 @@ async function startLockedNode(
     (route, packet) => relaySessionServer?.hasSession(route.id)
       ? relaySessionServer.sendRoutedPacket(route.id, packet)
       : transport.sendRoutedPacket(route.endpoint, packet, identity, route.id),
-    (envelope, packetId) => acceptMessage(packetId, envelope),
+    (envelope, packetId) => {
+      acceptMessage(packetId, envelope);
+    },
     {
       onRouteMetricsUpdated: (routeId, metrics) => {
         const contact = contacts.getById(routeId);
@@ -211,6 +353,28 @@ async function startLockedNode(
       });
     }
   }
+  let siblingsEndpoint: () => TransportEndpoint | undefined = () => undefined;
+  const siblings = createSiblingSync({
+    identity,
+    filePath: join(options.stateDirectory, "siblings.json"),
+    inbox,
+    selfEndpoint: () => siblingsEndpoint(),
+    accept: acceptSynced,
+    onError
+  });
+  let vault: Vault | undefined;
+  if (options.vault !== false) {
+    vault = createVault({
+      identity,
+      filePath: join(options.stateDirectory, "vault.json"),
+      inbox,
+      contacts,
+      selfEndpoint: () => siblingsEndpoint(),
+      accept: acceptSynced,
+      onError,
+      ...options.vault
+    });
+  }
   const server = await transport.listen(
     (envelope) => {
       acceptMessage(randomUUID(), envelope);
@@ -226,23 +390,61 @@ async function startLockedNode(
     }
   );
 
+  const selfEndpoint = (): TransportEndpoint | undefined =>
+    options.advertiseHost === undefined || server.tcpAddress === undefined
+      ? undefined
+      : {
+          transport: "tcp",
+          address: { host: options.advertiseHost, port: server.tcpAddress.port }
+        };
+  siblingsEndpoint = selfEndpoint;
   peers = createPeerManager(
     {
       identity,
       contacts,
       router,
-      selfEndpoint: () =>
-        options.advertiseHost === undefined || server.tcpAddress === undefined
-          ? undefined
-          : {
-              transport: "tcp",
-              address: { host: options.advertiseHost, port: server.tcpAddress.port }
-            },
+      siblings,
+      ...(vault === undefined ? {} : { vault }),
+      selfEndpoint,
       onError
     },
     options.peers
   );
   const peerManager = peers;
+
+  const deleteMessage = (packetId: string): boolean => {
+    const stored = inbox.entries().find((entry) => entry.packetId === packetId);
+    const plaintext = stored === undefined ? undefined : inbox.read(packetId);
+    const service = plaintext === undefined ? undefined : decodeServiceMessage(plaintext).service;
+    // Ledger entries are permanent, except the record of a sent message.
+    if (
+      stored === undefined || plaintext === undefined ||
+      isSystemService(service) && service !== "dtn.sent"
+    ) {
+      return false;
+    }
+    ledger.record({
+      op: "delete",
+      at: Date.now(),
+      sender: stored.envelope.senderId,
+      signature: stored.envelope.signature
+    });
+    inbox.remove(packetId);
+    vault?.release(stored.envelope);
+    void vault?.replicate().catch((error: unknown) => {
+      onError(error instanceof Error ? error : new Error(String(error)));
+    });
+    return true;
+  };
+  const isHidden = (packetId: string): boolean => {
+    const plaintext = inbox.read(packetId);
+    return plaintext === undefined || isSystemService(decodeServiceMessage(plaintext).service);
+  };
+  const visibleInbox: MessageInbox = {
+    ...inbox,
+    list: () => inbox.list().filter((summary) => !isHidden(summary.packetId)),
+    remove: deleteMessage
+  };
 
   let discovery: TrustedPeerDiscovery | undefined;
   let retryWorker: RetryWorker | undefined;
@@ -357,7 +559,7 @@ async function startLockedNode(
     identity,
     address: server.endpoint,
     contacts,
-    inbox,
+    inbox: visibleInbox,
     queue,
     router,
     connect: (address) => peerManager.greet(address),
@@ -368,39 +570,47 @@ async function startLockedNode(
     get relaySessionConnected() {
       return relaySessionClient?.connected === true;
     },
-    async send(contactLabel, plaintext) {
+    siblings,
+    sync: () => siblings.pullAll(),
+    async send(contactLabel, plaintext, sendOptions = {}) {
       const contact = contacts.get(contactLabel) ?? contacts.getById(contactLabel);
       if (contact === undefined) {
         throw new Error(`Recipient contact is not bookmarked: ${contactLabel}`);
       }
-      return router.send(sealMessage(identity, contact.publicIdentity, plaintext));
-    },
-    onMessage(listener, listenerOptions = {}) {
-      const replay = listenerOptions.replay === true ? inbox.list() : [];
-      const subscription = { listener };
-      messageListeners.add(subscription);
-      if (replay.length > 0) {
-        void (async () => {
-          for (const summary of replay) {
-            if (!messageListeners.has(subscription)) {
-              return;
-            }
-            const plaintext = inbox.read(summary.packetId);
-            if (plaintext !== undefined) {
-              await notifyListener(subscription, {
-                packetId: summary.packetId,
-                senderId: summary.senderId,
-                receivedAt: summary.receivedAt,
-                plaintext
-              });
-            }
-          }
-        })();
+      if (sendOptions.service !== undefined) {
+        validateServiceName(sendOptions.service);
       }
-      return () => {
-        messageListeners.delete(subscription);
-      };
+      const payload = encodeServiceMessage(plaintext, sendOptions.service);
+      const outcome = await router.send(sealMessage(identity, contact.publicIdentity, payload));
+      ledger.record({
+        op: "sent",
+        at: Date.now(),
+        to: contact.publicIdentity.id,
+        ...(sendOptions.service === undefined ? {} : { service: sendOptions.service }),
+        body: Buffer.from(plaintext).toString("base64")
+      });
+      return outcome;
     },
+    history: () => ledger.history(),
+    delete: deleteMessage,
+    replicate: () => vault?.replicate() ?? Promise.resolve(),
+    economy: () => vault?.economy() ?? {
+      replicasWanted: 0,
+      blobs: 0,
+      fullyReplicated: 0,
+      storedOutBytes: 0,
+      heldBytes: 0,
+      capacityBytes: 0,
+      peers: []
+    },
+    forward(service, target, forwardOptions = {}) {
+      validateServiceName(service);
+      return subscribe(
+        (message) => forwardToPort(target, message.plaintext),
+        { service, ...(forwardOptions.replay === true ? { replay: true } : {}) }
+      );
+    },
+    onMessage: (listener, listenerOptions = {}) => subscribe(listener, listenerOptions),
     stop() {
       if (stopPromise === undefined) {
         stopPromise = (async () => {

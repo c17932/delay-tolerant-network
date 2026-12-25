@@ -302,6 +302,74 @@ Greeting and gossip run over TCP. Signed LAN discovery follows the same peer
 policy: strangers are admitted (and remembered) only when `trust` and
 `remember` allow it.
 
+## One identity, many devices
+
+Everything a node does is derived from one identity: an Ed25519 signing key and
+an X25519 encryption key. Nothing ties it to a machine, so take it with you:
+
+```sh
+# on the first device: write the two private keys (mode 0600; guard this file)
+DTN_PASSPHRASE=... npm run cli -- identity keys ./state ./keys.json
+# on the new device: rebuild the same identity (or import a copied identity.json)
+DTN_PASSPHRASE=... npm run cli -- identity import ./state ./keys.json
+```
+
+From code, `exportIdentityKeys(identity)` and `restoreIdentity(keys)` do the same.
+
+Devices holding the same identity recognise each other during the handshake
+(only the owner of the keys can complete it) and become **siblings**: they trust
+each other outright and pull each other's inbox, so a message that reached one
+device shows up on the rest, and a new device inherits your history. Point one
+sibling at another with `connect`, `DTN_BOOTSTRAP`, or the `bootstrap` option;
+setting `advertiseHost` lets the other side find you in return. Siblings are
+saved in `siblings.json` and re-synced on every gossip tick (or call
+`node.sync()`). Sibling sync needs TCP.
+
+### One set of everything
+
+An identity's durable state is a ledger of messages sealed to itself, stored in
+the inbox next to everything else: bookmarked contacts, an append-only log of
+what you sent, and deletions. Because they are ordinary inbox entries they sync
+between siblings and replicate like any other data. `node.history()` (CLI:
+`history <state>`) returns all traffic in and out; `node.delete(packetId)`
+removes a message on every device and from every replica. Bookmarks sync with
+last-writer-wins; learned peers and route metrics stay local. Only the node's
+own keys can write the ledger. The `dtn.` service prefix is reserved for it.
+Bookmark changes made through the offline `contact` CLI are not synced; use the
+API on a running node.
+
+### Long-term store-and-forward
+
+Each gossip tick (or `node.replicate()`) a node places encrypted copies of its
+identity's messages and ledger on up to `replicas` (default 3) other nodes,
+picking peers by score: reliability, measured bit rate, latency, load and
+carbon. Holders cannot read what they keep. Any node pointed at a holder with
+only the keys gets everything back (`node.connect(address)` pulls it), until
+the identity deletes it, which tells every holder to drop its copy.
+
+Storage is an economy. A node holds data for a peer up to `baseQuotaBytes`
+(8 MiB) plus `reciprocity` (1) times what that peer holds for it, within
+`capacityBytes` (256 MiB) overall. Tune with the `vault` node option or turn it
+off with `vault: false`. `node.economy()` (CLI: `economy <state>`) reports per
+peer what is held for them, what they hold of yours, bit rate and score.
+
+## Services
+
+A message may name the application it is for. The service name travels inside
+the encrypted payload, so relays never see it.
+
+```ts
+await node.send(contactId, Buffer.from("hello"), { service: "chat" });
+node.onMessage((message) => {/* message.service, message.plaintext */}, { service: "chat" });
+node.forward("mail", { port: 2525 }); // each "mail" message is written to 127.0.0.1:2525
+```
+
+From the CLI: `send <state> <contact> --service chat "hello"` and
+`DTN_FORWARD=mail=2525,chat=127.0.0.1:3000 npm run cli -- run <state>`.
+`inbox list` shows each message's service. Messages without a service are
+ordinary messages. The `onMessage`/`forward` option `replay: true` also
+delivers what is already in the inbox.
+
 ## Persistent internet sessions
 
 For recipients behind NAT or firewalls, run a node with a persistent

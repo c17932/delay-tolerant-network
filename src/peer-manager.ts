@@ -8,6 +8,8 @@ import {
   type PeerHint
 } from "./local-transport.js";
 import type { Router } from "./routing.js";
+import type { SiblingSync } from "./siblings.js";
+import type { Vault } from "./vault.js";
 import {
   localAddressFromEndpoint,
   type LocalAddress,
@@ -53,6 +55,8 @@ export interface PeerManagerDependencies {
   readonly identity: Identity;
   readonly contacts: ContactStore;
   readonly router: Router;
+  readonly siblings: SiblingSync;
+  readonly vault?: Vault;
   readonly selfEndpoint?: () => TransportEndpoint | undefined;
   readonly onError: (error: Error) => void;
   readonly now?: () => number;
@@ -64,7 +68,7 @@ export function createPeerManager(
   dependencies: PeerManagerDependencies,
   options: PeerOptions = {}
 ): PeerManager {
-  const { identity, contacts, router, onError } = dependencies;
+  const { identity, contacts, router, siblings, vault, onError } = dependencies;
   const now = dependencies.now ?? Date.now;
   const trust = options.trust ?? "open";
   const remember = options.remember ?? true;
@@ -169,6 +173,10 @@ export function createPeerManager(
 
   const manager: PeerManager = {
     admit(peer) {
+      // Whoever holds this node's own keys is its owner on another device.
+      if (peer.id === identity.publicIdentity.id) {
+        return true;
+      }
       if (!trusts(peer)) {
         return false;
       }
@@ -180,21 +188,51 @@ export function createPeerManager(
       learnPeer(peer);
     },
     handleHello(peer, hello) {
+      if (peer.id === identity.publicIdentity.id) {
+        const isNew = siblings.add(hello.endpoint);
+        siblings.learnHints(hello.peers);
+        if (isNew && hello.endpoint !== undefined) {
+          const address = localAddressFromEndpoint(hello.endpoint);
+          if (address !== undefined) {
+            siblings.pull(address).catch((error: unknown) => {
+              onError(error instanceof Error ? error : new Error(String(error)));
+            });
+          }
+        }
+        const own = dependencies.selfEndpoint?.();
+        return {
+          ...(own === undefined ? {} : { endpoint: own }),
+          peers: siblings.hints(),
+          ...(hello.sync === undefined ? {} : { sync: siblings.serve(hello.sync.since ?? 0) })
+        };
+      }
       if (learnPeer(peer, hello.endpoint)) {
         ingest(hello.peers);
         forced();
       }
-      return greeting(peer.id);
+      const reply = greeting(peer.id);
+      return hello.sync === undefined || vault === undefined
+        ? reply
+        : { ...reply, sync: vault.hold(peer, hello.sync) };
     },
     async greet(address) {
       const result = await sendLocalHello(address, greeting(), identity);
       validatePublicIdentity(result.peer);
+      if (result.peer.id === identity.publicIdentity.id) {
+        // Another device of ours: remember where it is and catch up with it.
+        siblings.add({ transport: "tcp", address });
+        siblings.learnHints(result.hello.peers);
+        await siblings.pull(address);
+        return result.peer;
+      }
       // Pointing this node at an address is itself an act of trust.
       const endpoint: TransportEndpoint = { transport: "tcp", address };
       contacts.learn(result.peer, { endpoint, now: now() });
       installRoute(result.peer.id);
       ingest(result.hello.peers);
       forced();
+      // Whatever this peer is holding for our identity comes back to us.
+      await vault?.pull(address, result.peer.id).catch(() => undefined);
       return result.peer;
     },
     async gossipNow() {
@@ -206,6 +244,8 @@ export function createPeerManager(
           // Unreachable now; delay tolerance means we try again later.
         }
       }
+      await siblings.pullAll();
+      await vault?.replicate();
       if (!gossip) {
         return;
       }
@@ -226,6 +266,8 @@ export function createPeerManager(
           );
           contacts.learn(result.peer, { now: now() });
           ingest(result.hello.peers);
+          await vault?.pull(localAddressFromEndpoint(contact.endpoint!)!, result.peer.id)
+            .catch(() => undefined);
         } catch {
           // Peer offline; its record simply ages.
         }

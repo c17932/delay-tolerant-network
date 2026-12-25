@@ -29,19 +29,35 @@ export interface InboxOptions {
   readonly onSenderAccepted?: (identity: PublicIdentity) => void;
 }
 
+export interface AcceptOptions {
+  /** Accept the envelope's sender introduction without consulting the unknown-sender policy. */
+  readonly trustIntroduction?: boolean;
+}
+
 export interface MessageInbox {
   readonly filePath: string;
-  accept(packetId: string, envelope: MessageEnvelope): InboxRecord;
+  accept(packetId: string, envelope: MessageEnvelope, options?: AcceptOptions): InboxRecord;
   has(packetId: string): boolean;
+  /** The stored record for this exact message, whatever packet ID delivered it. */
+  find(envelope: MessageEnvelope): InboxRecord | undefined;
+  /** Whether this message was deleted here and should not be restored by device sync. */
+  isRemoved(envelope: MessageEnvelope): boolean;
+  /** Stored records in arrival order; receivedAt is strictly increasing. */
+  entries(): readonly InboxRecord[];
   read(packetId: string): Buffer | undefined;
   list(): readonly InboxMessageSummary[];
   remove(packetId: string): boolean;
+  /** Deletes a message by identity, remembering it even if it has not arrived yet. */
+  bury(senderId: string, signature: string): void;
 }
 
 interface StoredInbox {
   readonly version: 1;
   readonly messages: readonly InboxRecord[];
+  readonly removed?: readonly string[];
 }
+
+const MAX_REMOVED_MARKERS = 10_000;
 
 const DEFAULT_MAX_INBOX_ENTRIES = 10_000;
 const DEFAULT_MAX_INBOX_BYTES = 256 * 1024 * 1024;
@@ -60,9 +76,11 @@ function isEnvelope(value: unknown): value is MessageEnvelope {
     typeof envelope.signature === "string";
 }
 
-function loadRecords(filePath: string): readonly InboxRecord[] {
+function loadRecords(
+  filePath: string
+): { readonly records: readonly InboxRecord[]; readonly removed: readonly string[] } {
   if (!existsSync(filePath)) {
-    return [];
+    return { records: [], removed: [] };
   }
 
   const value: unknown = JSON.parse(readFileSync(filePath, "utf8"));
@@ -115,11 +133,22 @@ function loadRecords(filePath: string): readonly InboxRecord[] {
     });
   }
 
-  return records;
+  const removed = "removed" in value && Array.isArray(value.removed)
+    ? value.removed.filter((item): item is string => typeof item === "string")
+    : [];
+  return { records, removed };
 }
 
-function persist(filePath: string, records: readonly InboxRecord[]): void {
-  const stored: StoredInbox = { version: 1, messages: records };
+function persist(
+  filePath: string,
+  records: readonly InboxRecord[],
+  removed: readonly string[]
+): void {
+  const stored: StoredInbox = {
+    version: 1,
+    messages: records,
+    ...(removed.length === 0 ? {} : { removed })
+  };
   writeFileAtomically(filePath, JSON.stringify(stored, null, 2));
 }
 
@@ -129,7 +158,9 @@ export function createInbox(
   contacts: ContactStore,
   options: InboxOptions = {}
 ): MessageInbox {
-  let records = [...loadRecords(filePath)];
+  const loaded = loadRecords(filePath);
+  let records = [...loaded.records];
+  let removedMarkers = [...loaded.removed];
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_INBOX_ENTRIES;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_INBOX_BYTES;
   const now = options.now ?? Date.now;
@@ -154,15 +185,30 @@ export function createInbox(
     openMessage(recipient, record.senderIdentity, record.envelope);
   }
 
-  const commit = (nextRecords: readonly InboxRecord[]): void => {
+  const commit = (
+    nextRecords: readonly InboxRecord[],
+    nextRemoved: readonly string[] = removedMarkers
+  ): void => {
     assertWithinLimits(nextRecords);
-    persist(filePath, nextRecords);
+    const trimmed = nextRemoved.slice(-MAX_REMOVED_MARKERS);
+    persist(filePath, nextRecords, trimmed);
     records = [...nextRecords];
+    removedMarkers = [...trimmed];
+  };
+  const marker = (envelope: MessageEnvelope): string => `${envelope.senderId}:${envelope.signature}`;
+  const findEnvelope = (envelope: MessageEnvelope): InboxRecord | undefined =>
+    records.find((record) =>
+      record.envelope.signature === envelope.signature &&
+      record.envelope.senderId === envelope.senderId
+    );
+  const nextReceivedAt = (): number => {
+    const last = records[records.length - 1]?.receivedAt ?? 0;
+    return Math.max(now(), last + 1);
   };
 
   return {
     filePath,
-    accept(packetId, envelope) {
+    accept(packetId, envelope, acceptOptions = {}) {
       if (typeof packetId !== "string" || packetId.length === 0 || packetId.length > 128) {
         throw new Error("Inbox packet ID is invalid");
       }
@@ -180,12 +226,18 @@ export function createInbox(
         return existing;
       }
 
+      const duplicate = findEnvelope(bareEnvelope as MessageEnvelope);
+      if (duplicate !== undefined) {
+        return duplicate;
+      }
+
       let senderIdentity = contacts.getById(envelope.senderId)?.publicIdentity;
       const introduced = senderIdentity === undefined;
       if (senderIdentity === undefined) {
         if (
           introduction === undefined ||
-          options.acceptUnknownSender?.(introduction) !== true
+          acceptOptions.trustIntroduction !== true &&
+            options.acceptUnknownSender?.(introduction) !== true
         ) {
           throw new Error("Message sender is not bookmarked");
         }
@@ -197,7 +249,7 @@ export function createInbox(
         packetId,
         senderIdentity,
         envelope: bareEnvelope,
-        receivedAt: now()
+        receivedAt: nextReceivedAt()
       };
       commit([...records, record]);
       if (introduced) {
@@ -207,6 +259,15 @@ export function createInbox(
     },
     has(packetId) {
       return records.some((record) => record.packetId === packetId);
+    },
+    find(envelope) {
+      return findEnvelope(envelope);
+    },
+    isRemoved(envelope) {
+      return removedMarkers.includes(marker(envelope));
+    },
+    entries() {
+      return [...records];
     },
     read(packetId) {
       const record = records.find((message) => message.packetId === packetId);
@@ -221,12 +282,28 @@ export function createInbox(
         receivedAt: record.receivedAt
       }));
     },
+    bury(senderId, signature) {
+      const key = `${senderId}:${signature}`;
+      const target = records.find((record) =>
+        record.envelope.senderId === senderId && record.envelope.signature === signature
+      );
+      if (target === undefined && removedMarkers.includes(key)) {
+        return;
+      }
+      commit(
+        records.filter((record) => record !== target),
+        removedMarkers.includes(key) ? removedMarkers : [...removedMarkers, key]
+      );
+    },
     remove(packetId) {
-      const next = records.filter((record) => record.packetId !== packetId);
-      if (next.length === records.length) {
+      const target = records.find((record) => record.packetId === packetId);
+      if (target === undefined) {
         return false;
       }
-      commit(next);
+      commit(
+        records.filter((record) => record !== target),
+        [...removedMarkers, marker(target.envelope)]
+      );
       return true;
     }
   };

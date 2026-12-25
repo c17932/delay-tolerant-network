@@ -257,3 +257,37 @@ test("sends and reads a message across two CLI processes", async () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("takes an identity to another device by keys or by encrypted file", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "dtn-cli-identity-"));
+  const original = join(directory, "original");
+  const fromKeys = join(directory, "from-keys");
+  const fromFile = join(directory, "from-file");
+  const keysPath = join(directory, "keys.json");
+  const output: string[] = [];
+  const print = (text: string): void => {
+    output.push(text);
+  };
+
+  try {
+    await runCli(["init", original], { DTN_PASSPHRASE: "first passphrase" }, print);
+    const id = output[0];
+    await runCli(["identity", "keys", original, keysPath], { DTN_PASSPHRASE: "first passphrase" }, print);
+    await runCli(["identity", "import", fromKeys, keysPath], { DTN_PASSPHRASE: "second passphrase" }, print);
+    await runCli(
+      ["identity", "import", fromFile, join(original, "identity.json")],
+      { DTN_PASSPHRASE: "third passphrase", DTN_IMPORT_PASSPHRASE: "first passphrase" },
+      print
+    );
+    assert.deepEqual(output.slice(-2), [id, id]);
+    await assert.rejects(
+      () => runCli(["identity", "import", fromKeys, keysPath], { DTN_PASSPHRASE: "x" }, print),
+      /Identity already exists/
+    );
+    await assert.rejects(
+      () => runCli(["identity", "keys", original, keysPath], { DTN_PASSPHRASE: "first passphrase" }, print)
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -43,9 +43,30 @@ export interface PeerHint {
 export interface HelloPayload {
   readonly endpoint?: TransportEndpoint;
   readonly peers: readonly PeerHint[];
+  readonly sync?: SyncPayload;
+}
+
+/**
+ * Device sync between nodes holding the same identity. A request carries
+ * `since`; the reply carries `envelopes` plus the `until` cursor to resume from.
+ * Keys must stay in this order because hellos are signed as serialized.
+ */
+export interface SyncPayload {
+  readonly since?: number;
+  readonly envelopes?: readonly MessageEnvelope[];
+  readonly until?: number;
+  readonly more?: boolean;
+  /** Vault requests: messages sealed to the requester for the responder to hold. */
+  readonly put?: readonly MessageEnvelope[];
+  /** Vault requests: blob IDs the requester has deleted. */
+  readonly drop?: readonly string[];
+  /** Vault replies: blob IDs the responder now holds for the requester. */
+  readonly stored?: readonly string[];
 }
 
 export const MAX_HELLO_PEERS = 32;
+export const MAX_SYNC_DROPS = 64;
+export const MAX_SYNC_ENVELOPES = 16;
 
 export type LocalServerOptions = TransportListenOptions;
 
@@ -207,7 +228,47 @@ function parseHello(value: unknown): HelloPayload {
       peers.push({ identity: hint.identity as PublicIdentity, endpoint: hint.endpoint });
     }
   }
-  return { ...(endpoint === undefined ? {} : { endpoint }), peers };
+  const sync = "sync" in value ? parseSync(value.sync) : undefined;
+  return {
+    ...(endpoint === undefined ? {} : { endpoint }),
+    peers,
+    ...(sync === undefined ? {} : { sync })
+  };
+}
+
+function parseSync(value: unknown): SyncPayload | undefined {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const isCursor = (item: unknown): item is number =>
+    typeof item === "number" && Number.isFinite(item) && item >= 0;
+  const envelopes = Array.isArray(record.envelopes)
+    ? (record.envelopes.slice(0, MAX_SYNC_ENVELOPES) as unknown[])
+      .filter((item): item is MessageEnvelope => typeof item === "object" && item !== null)
+    : undefined;
+  const objects = (item: unknown): MessageEnvelope[] | undefined =>
+    Array.isArray(item)
+      ? (item.slice(0, MAX_SYNC_ENVELOPES) as unknown[])
+        .filter((entry): entry is MessageEnvelope => typeof entry === "object" && entry !== null)
+      : undefined;
+  const strings = (item: unknown): string[] | undefined =>
+    Array.isArray(item)
+      ? (item.slice(0, MAX_SYNC_DROPS) as unknown[])
+        .filter((entry): entry is string => typeof entry === "string" && entry.length <= 128)
+      : undefined;
+  const put = objects(record.put);
+  const drop = strings(record.drop);
+  const stored = strings(record.stored);
+  return {
+    ...(isCursor(record.since) ? { since: record.since } : {}),
+    ...(envelopes === undefined ? {} : { envelopes }),
+    ...(isCursor(record.until) ? { until: record.until } : {}),
+    ...(typeof record.more === "boolean" ? { more: record.more } : {}),
+    ...(put === undefined ? {} : { put }),
+    ...(drop === undefined ? {} : { drop }),
+    ...(stored === undefined ? {} : { stored })
+  };
 }
 
 function parseFrame(

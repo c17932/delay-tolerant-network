@@ -7,7 +7,11 @@ import {
   createIdentity,
   createInbox,
   createMessageQueue,
+  decodeServiceMessage,
+  isSystemService,
+  exportIdentityKeys,
   loadIdentity,
+  restoreIdentity,
   saveIdentity,
   startNode,
   localAddressFromEndpoint,
@@ -16,15 +20,20 @@ import {
   udpTransport,
   udpTcpFallbackTransport,
   validatePublicIdentity,
+  type IdentityKeys,
   type NodeOptions,
   type PublicIdentity,
   type RelaySessionStatus
 } from "./index.js";
 import { writeFileAtomically } from "./atomic-write.js";
+import { createLedger } from "./ledger.js";
+import { createVault } from "./vault.js";
 
 const USAGE = `Usage:
   npm run cli -- init <state-directory>
   npm run cli -- identity export <state-directory> <public-identity.json>
+  npm run cli -- identity keys <state-directory> <private-keys.json>
+  npm run cli -- identity import <state-directory> <identity-or-keys.json>
   npm run cli -- contact add <state-directory> <label> <public-identity.json>
   npm run cli -- contact list <state-directory>
   npm run cli -- contact keep <state-directory> <label-or-id> [new-label]
@@ -37,9 +46,11 @@ const USAGE = `Usage:
   npm run cli -- outbox prune <state-directory>
   npm run cli -- run <state-directory>
   npm run cli -- connect <state-directory> <host> <port>
-  npm run cli -- send <state-directory> <contact-label> <message>
+  npm run cli -- send <state-directory> <contact-label> [--service <name>] <message>
   npm run cli -- inbox list <state-directory>
   npm run cli -- inbox read <state-directory> <packet-id>
+  npm run cli -- history <state-directory>
+  npm run cli -- economy <state-directory>
 
 Set DTN_PASSPHRASE for commands that load or create the local identity.
 Set DTN_HOST and DTN_PORT to configure the listener. Set DTN_ADVERTISE_HOST
@@ -52,7 +63,13 @@ session address for future runs.
 Point a node at any other node with DTN_BOOTSTRAP=host:port[,host:port...] or
 "connect". DTN_TRUST is open (default; admit any peer that proves an identity) or
 known (bookmarked peers only). DTN_REMEMBER=false stops remembering admitted
-peers; DTN_FORGET_AFTER_MS drops remembered peers unheard for that long.`;
+peers; DTN_FORGET_AFTER_MS drops remembered peers unheard for that long.
+Take your identity to another device with "identity keys" (writes the private
+keys; guard that file) or by copying identity.json, then "identity import" there
+with DTN_PASSPHRASE (and DTN_IMPORT_PASSPHRASE if identity.json used another).
+Devices sharing an identity sync inboxes: "connect" one to the other, or set
+DTN_BOOTSTRAP and DTN_ADVERTISE_HOST. Set DTN_FORWARD=service=port[,service=host:port...]
+to hand messages addressed to a service to a local TCP port while "run" is active.`;
 
 function parsePeerOptions(environment: NodeJS.ProcessEnv): NodeOptions["peers"] {
   const trust = environment.DTN_TRUST;
@@ -90,6 +107,29 @@ function parsePeerOptions(environment: NodeJS.ProcessEnv): NodeOptions["peers"] 
 }
 
 type Print = (text: string) => void;
+
+function parseForwards(
+  environment: NodeJS.ProcessEnv
+): readonly (readonly [string, { host?: string; port: number }])[] {
+  return (environment.DTN_FORWARD ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => {
+      const split = entry.indexOf("=");
+      const service = entry.slice(0, split);
+      const destination = entry.slice(split + 1);
+      const separator = destination.lastIndexOf(":");
+      const port = Number(separator < 0 ? destination : destination.slice(separator + 1));
+      if (split < 1 || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("DTN_FORWARD entries must be service=port or service=host:port");
+      }
+      return [
+        service,
+        separator < 1 ? { port } : { host: destination.slice(0, separator), port }
+      ] as const;
+    });
+}
 
 interface RelaySessionConfiguration {
   readonly host: string;
@@ -360,6 +400,53 @@ export async function runCli(
         throw new Error(`Identity already exists: ${identityPath}`);
       }
       const identity = createIdentity();
+      saveIdentity(identity, identityPath, requirePassphrase(environment));
+      print(identity.publicIdentity.id);
+    } finally {
+      releaseLock();
+    }
+    return;
+  }
+
+  if (command === "identity" && rest[0] === "keys") {
+    const [, stateDirectory, outputPath] = rest;
+    if (rest.length !== 3 || stateDirectory === undefined || outputPath === undefined) {
+      throw new Error(USAGE);
+    }
+    const identity = loadIdentity(
+      join(stateDirectory, "identity.json"),
+      requirePassphrase(environment)
+    );
+    writeFileSync(
+      outputPath,
+      `${JSON.stringify({ version: 1, ...exportIdentityKeys(identity) }, null, 2)}\n`,
+      { encoding: "utf8", flag: "wx", mode: 0o600 }
+    );
+    print(outputPath);
+    return;
+  }
+
+  if (command === "identity" && rest[0] === "import") {
+    const [, stateDirectory, sourcePath] = rest;
+    if (rest.length !== 3 || stateDirectory === undefined || sourcePath === undefined) {
+      throw new Error(USAGE);
+    }
+    mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+    const releaseLock = acquireStateLock(stateDirectory);
+    try {
+      const identityPath = join(stateDirectory, "identity.json");
+      if (existsSync(identityPath)) {
+        throw new Error(`Identity already exists: ${identityPath}`);
+      }
+      const source: unknown = JSON.parse(readFileSync(sourcePath, "utf8"));
+      const isStoredIdentity =
+        typeof source === "object" && source !== null && "publicIdentity" in source;
+      const identity = isStoredIdentity
+        ? loadIdentity(
+            sourcePath,
+            environment.DTN_IMPORT_PASSPHRASE ?? requirePassphrase(environment)
+          )
+        : restoreIdentity(source as IdentityKeys);
       saveIdentity(identity, identityPath, requirePassphrase(environment));
       print(identity.publicIdentity.id);
     } finally {
@@ -674,6 +761,9 @@ export async function runCli(
         : { relaySessionAddress: node.relaySessionAddress })
     }));
     startupOutputSent = true;
+    for (const [service, target] of parseForwards(environment)) {
+      node.forward(service, target);
+    }
     await waitForShutdown(() => node.stop());
     return;
   }
@@ -696,7 +786,9 @@ export async function runCli(
       const peer = await node.connect({ host, port });
       print(JSON.stringify({
         id: peer.id,
-        label: node.contacts.getById(peer.id)?.label,
+        ...(peer.id === node.identity.publicIdentity.id
+          ? { sibling: true, inbox: node.inbox.list().length }
+          : { label: node.contacts.getById(peer.id)?.label }),
         peers: node.contacts.list().length
       }));
     } finally {
@@ -713,6 +805,14 @@ export async function runCli(
     if (stateDirectory === undefined || contactLabel === undefined) {
       throw new Error(USAGE);
     }
+    let service: string | undefined;
+    if (messageParts[0] === "--service") {
+      service = messageParts[1];
+      messageParts.splice(0, 2);
+      if (service === undefined || messageParts.length === 0) {
+        throw new Error(USAGE);
+      }
+    }
     const recipient = (() => { const store = createContactStore(join(stateDirectory, "contacts.json")); return store.get(contactLabel) ?? store.getById(contactLabel); })();
     if (recipient === undefined) {
       throw new Error(`Recipient contact is not bookmarked: ${contactLabel}`);
@@ -721,11 +821,56 @@ export async function runCli(
     const node = await startNode(getNodeOptions(stateDirectory, sendEnvironment, 0));
     try {
       await waitForRoute(node, recipient.publicIdentity.id, getRouteWaitMs(environment));
-      const outcome = await node.send(contactLabel, Buffer.from(messageParts.join(" ")));
+      const outcome = await node.send(
+        contactLabel,
+        Buffer.from(messageParts.join(" ")),
+        service === undefined ? {} : { service }
+      );
       print(JSON.stringify(outcome, null, 2));
     } finally {
       await node.stop();
     }
+    return;
+  }
+
+  if (command === "history" || command === "economy") {
+    const [stateDirectory] = rest;
+    if (stateDirectory === undefined || rest.length !== 1) {
+      throw new Error(USAGE);
+    }
+    const identity = loadIdentity(
+      join(stateDirectory, "identity.json"),
+      requirePassphrase(environment)
+    );
+    const contacts = createContactStore(join(stateDirectory, "contacts.json"));
+    const inbox = createInbox(join(stateDirectory, "inbox.json"), identity, contacts);
+    const unused = (): never => {
+      throw new Error("This command only reads state");
+    };
+    if (command === "history") {
+      const ledger = createLedger({
+        identity,
+        filePath: join(stateDirectory, "ledger.json"),
+        contacts,
+        inbox,
+        append: unused,
+        onError: unused
+      });
+      print(JSON.stringify(ledger.history().map((entry) => ({
+        ...entry,
+        body: entry.body.toString("utf8")
+      })), null, 2));
+      return;
+    }
+    const vault = createVault({
+      identity,
+      filePath: join(stateDirectory, "vault.json"),
+      inbox,
+      contacts,
+      accept: unused,
+      onError: unused
+    });
+    print(JSON.stringify(vault.economy(), null, 2));
     return;
   }
 
@@ -741,7 +886,13 @@ export async function runCli(
     const contacts = createContactStore(join(stateDirectory, "contacts.json"));
     const inbox = createInbox(join(stateDirectory, "inbox.json"), identity, contacts);
     if (action === "list" && packetId === undefined && rest.length === 2) {
-      print(JSON.stringify(inbox.list(), null, 2));
+      print(JSON.stringify(inbox.list().flatMap((summary) => {
+        const { service } = decodeServiceMessage(inbox.read(summary.packetId) ?? Buffer.alloc(0));
+        if (isSystemService(service)) {
+          return [];
+        }
+        return [service === undefined ? summary : { ...summary, service }];
+      }), null, 2));
       return;
     }
     if (action === "read" && packetId !== undefined && rest.length === 3) {
@@ -749,7 +900,7 @@ export async function runCli(
       if (message === undefined) {
         throw new Error(`Inbox message not found: ${packetId}`);
       }
-      print(message.toString("utf8"));
+      print(decodeServiceMessage(message).body.toString("utf8"));
       return;
     }
     throw new Error(USAGE);
